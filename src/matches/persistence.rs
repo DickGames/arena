@@ -199,6 +199,12 @@ impl MatchWrites {
                 ensure!(row.rows_affected() == 1, "finish rejected by match fence");
                 sqlx::query("INSERT INTO dg_match.match_result_outbox(match_id,payload) SELECT $1,$2 WHERE NOT EXISTS (SELECT 1 FROM dg_match.lobby_matches WHERE match_id=$1) ON CONFLICT DO NOTHING")
                     .bind(self.id).bind(message).execute(&mut *tx).await?;
+                crate::providers::enqueue(
+                    &mut tx,
+                    self.id,
+                    message["gameId"].as_str().unwrap_or_default(),
+                )
+                .await?;
                 if *ranked {
                     sqlx::query("INSERT INTO dg_match.platform_result_outbox(match_id,payload) VALUES($1,$2) ON CONFLICT DO NOTHING")
                         .bind(self.id).bind(message).execute(&mut *tx).await?;

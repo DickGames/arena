@@ -107,7 +107,14 @@ pub(super) async fn handle(
         q.member.ok_or_else(missing)?
     };
     let key = digest(&member);
-    let seats = if matches!(q.action.as_str(), "quick" | "create" | "bot") {
+    let external = crate::providers::external(&q.game);
+    let seats = if external {
+        let count = q.seats.unwrap_or(2);
+        if bot || !(2..=32).contains(&count) {
+            return Err(bad("invalid_external_seats"));
+        }
+        count
+    } else if matches!(q.action.as_str(), "quick" | "create" | "bot") {
         let rel =
             s.0.registry
                 .active(&q.game)
@@ -175,7 +182,7 @@ pub(super) async fn handle(
             let id = r.match_id.ok_or_else(|| bad("not_matched"))?;
             bot = r.members.iter().any(|k| k == "bot");
             let complete:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM dg_match.match_sessions WHERE id=$1 AND terminal IS NOT NULL)").bind(id).fetch_one(&mut *tx).await.map_err(db_error)?;
-            if !complete {
+            if !external && !complete {
                 return Err(Api(StatusCode::CONFLICT, "match_in_progress"));
             }
             let next = match &r.successor {
@@ -224,6 +231,18 @@ pub(super) async fn handle(
             .iter()
             .position(|k| k == &key)
             .ok_or_else(missing)?;
+        if external {
+            match crate::providers::allocate(&q.game, id, role, r.seats).await {
+                Ok(context) => {
+                    out["status"] = json!("matched");
+                    out["context"] = context;
+                }
+                Err(_) => {
+                    out["reason"] = json!("provider_pending");
+                }
+            }
+            return Ok(([("cache-control", "no-store")], Json(out)));
+        }
         let mut headers = HeaderMap::new();
         headers.insert(
             "x-admin-token",

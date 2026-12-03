@@ -30,3 +30,5 @@ Begin with quick match, private rooms, invitation codes, readiness, reconnect an
 ## Acceptance
 
 Use the same rules release for an Engine client and a plain Web client in one match. Test joining, ordering, private views, disconnect, recovery, final score and rematch. Keep language-neutral fixtures for every supported protocol version. Add Unity and Godot to the supported matrix only after real exported clients pass these checks.
+
+[External allocation and result delivery](providers.md) are optional server integrations.
