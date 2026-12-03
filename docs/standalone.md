@@ -21,6 +21,8 @@ Joining indicates readiness. Save the latest code and member and poll while wait
 
 ## Transport
 
+The browser prefers [Protobuf and negotiates JSON fallback](wire.md).
+
 Pin Arena by Git revision and import connectMatch from `@dickgames/arena-client/match`, or serve `/sdk/match-v1.js`. Pass the returned context, a refreshContext callback returning fresh context from poll (watch for observers), and onState, onFinished and onStatus handlers. Use sendInput for game commands. The client restores the seat and resends pending commands beyond the acknowledged sequence on reconnect. Dispose the connection when unloading the game.
 
 Enable DG_LOBBY_BOTS and DG_LOBBY_SPECTATORS separately by game ID. Rules implement bot decisions. Observers receive only the explicit spectatorView projection from seat zero and public events. Never put hidden information in this projection.

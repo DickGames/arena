@@ -1,3 +1,4 @@
+import {encodeFrame,decodeFrame,PROTOBUF,JSON_PROTOCOL} from '../sdk/browser/match-v1.js';
 import assert from 'node:assert/strict';
 import { randomUUID, randomBytes, createHash, createHmac } from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -200,16 +201,17 @@ function ticket(id, gameId, release, role, extra = {}) {
     createHmac('sha256', key).update(payload).digest('base64url')
   );
 }
-async function connect(host, id, t, protocol = 2) {
-  const ws = new WebSocket(host.url.replace('http:', 'ws:') + '/ws/' + id),
+async function connect(host, id, t, protocol = 2, formats = []) {
+  const ws = new WebSocket(host.url.replace('http:', 'ws:') + '/ws/' + id, formats),
     messages = [];
   sockets.add(ws);
   const closed = new Promise((resolve) =>
     ws.addEventListener('close', (e) => resolve(e.code)),
   );
-  ws.addEventListener('message', (e) => messages.push(JSON.parse(e.data)));
+  ws.binaryType = 'arraybuffer';
+  ws.addEventListener('message', (e) => messages.push(ws.protocol===PROTOBUF ? decodeFrame(e.data) : JSON.parse(e.data)));
   await once(ws, 'open');
-  const send = (m) => ws.send(JSON.stringify(m));
+  const send = (m) => ws.send(ws.protocol===PROTOBUF ? encodeFrame(m) : JSON.stringify(m));
   send({ type: 'auth', ticket: t, protocol });
   async function next(test, ms) {
     return wait(() => {
@@ -253,11 +255,13 @@ async function lobbyLifecycle(host) {
   assert.equal(id,b.context.matchId);
   assert.equal(a.context.wsUrl,'wss://games.example.org/ws/'+id);
   assert.equal(a.context.role,0);assert.equal(b.context.role,1);
-  const left=await connect(host,id,a.context.ticket);
-  const right=await connect(host,id,b.context.ticket);
+  const left=await connect(host,id,a.context.ticket,2,[JSON_PROTOCOL,PROTOBUF]);
+  assert.equal(left.ws.protocol,PROTOBUF);
+  const right=await connect(host,id,b.context.ticket,2,[JSON_PROTOCOL]);
+  assert.equal(right.ws.protocol,JSON_PROTOCOL);
   await left.state(m=>m.view.online.every(Boolean));
   const spectator=await lobby('watch',{code:a.code});
-  const viewer=await connect(host,id,spectator.context.ticket);
+  const viewer=await connect(host,id,spectator.context.ticket,2,[PROTOBUF]);
   assert.deepEqual((await viewer.state()).view,{turn:0,moves:0});
   left.send({type:'reaction',emoji:'👍'});
   assert.equal((await right.next(m=>m.type==='reaction')).seat,0);
@@ -265,7 +269,7 @@ async function lobbyLifecycle(host) {
   await viewer.state(m=>m.view.turn===1);
   await lobby('rematch',seat(a),409);
   left.send({type:'leave'});
-  await right.next(m=>m.type==='finished');
+  await Promise.all([left,right,viewer].map(peer=>peer.next(m=>m.type==='finished')));
   const replayA=await lobby('rematch',seat(a));
   const replayB=await lobby('rematch',seat(b));
   assert.equal(replayA.code,replayB.code);

@@ -1,4 +1,4 @@
-import { connectGame } from "./bridge.js";
+import { connectMatch } from "/sdk/match-v1.js";
 import { FIELD as F, clampPaddle } from "./protocol.js";
 const court = document.querySelector("#court");
 const ctx = court.getContext("2d");
@@ -7,12 +7,9 @@ const notice = element("notice");
 const exit = element("exit");
 const colors = ["#eaca79", "#a3d9d4"];
 let context;
-let socket;
 let latest;
 let previous;
 let receivedAt = 0;
-let connectTimer = 0;
-let retries = 0;
 let closed = false;
 let target = F.height / 2,
   localY = target,
@@ -107,85 +104,28 @@ function apply(s) {
     message("Подача через " + Math.ceil(s.serveMs / 1e3), "");
   else message("", "");
 }
-function openSocket() {
-  if (closed || !context || socket || latest?.phase === "finished") return;
-  const url = new URL(
-    "/ws/" + encodeURIComponent(context.matchId),
-    location.href,
-  );
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  const ws = new WebSocket(url);
-  socket = ws;
-  ws.addEventListener("open", () => {
-    if (!closed && ws === socket)
-      ws.send(JSON.stringify({ type: "auth", ticket: context.ticket }));
-  });
-  ws.addEventListener("message", (ev) => {
-    if (closed || ws !== socket) return;
-    let m;
-    try {
-      m = JSON.parse(ev.data);
-    } catch {
-      return;
-    }
-    if (m?.type === "finished" && m.matchId === context?.matchId) {
-      if (m.status === "aborted") {
-        closed = true;
-        keys.clear();
-        message(
-          "Партия прервана",
-          "Вернитесь в гостиную и начните новый матч.",
-        );
-      }
-      return;
-    }
-    if (m?.type === "state" && context && m.matchId === context.matchId) {
-      retries = 0;
-      apply(m);
-    }
-  });
-  ws.addEventListener("close", (ev) => {
-    if (ws !== socket) return;
-    socket = void 0;
-    if (closed || latest?.phase === "finished") return;
-    if (ev.code === 4409 || ev.code === 4403) {
-      message(
-        "Место открыто в другом окне",
-        "Вернитесь в гостиную, чтобы занять место снова.",
-      );
-      return;
-    }
-    if (ev.code === 4401) {
-      message("Обновляем билет", "Клуб запрашивает новый доступ к матчу.");
-      connectTimer = window.setTimeout(
-        () => bridge.requestContext(),
-        Math.min(8e3, 600 * 2 ** Math.min(4, retries++)),
-      );
-      return;
-    }
-    message("Восстанавливаем связь", "Ваша ракетка ждёт в том же матче.");
-    connectTimer = window.setTimeout(
-      openSocket,
-      Math.min(4e3, 350 * 2 ** Math.min(4, retries++)),
-    );
-  });
-}
-const bridge = connectGame((c) => {
-  context = c;
-  exit.disabled = false;
-  labels();
-  openSocket();
+const match = connectMatch({
+  onContext(c) {
+    context = c;
+    exit.disabled = false;
+    labels();
+  },
+  onState: apply,
+  onStatus: (title) => message(title, ""),
+  onFinished(_, frame) {
+    closed = true;
+    keys.clear();
+    if (frame.status === "aborted")
+      message("Партия прервана", "Вернитесь в гостиную и начните новый матч.");
+  },
 });
-if (!bridge.hosted)
+if (parent === window && !window.webkit?.messageHandlers?.dickGames)
   message(
     "Откройте телевизор в гостиной",
     "Для дуэли нужны два игрока с приглашением в один клуб.",
   );
 exit.addEventListener("click", () => {
-  if (!context) return;
-  if (socket?.readyState === WebSocket.OPEN && latest?.phase !== "finished")
-    socket.send(JSON.stringify({ type: "leave" }));
-  bridge.returnToClub();
+  if (context) match.returnToClub();
 });
 function input(y) {
   target = clampPaddle(y);
@@ -243,10 +183,9 @@ function updateLocal(dt, now) {
   localY += Math.sign(diff) * Math.min(Math.abs(diff), F.paddleSpeed * dt);
   if (
     now - lastInput >= 33 &&
-    socket?.readyState === WebSocket.OPEN &&
-    lastTarget !== target
+    lastTarget !== target &&
+    match.sendInput({ type: "move", y: target })
   ) {
-    socket.send(JSON.stringify({ type: "move", y: target }));
     lastInput = now;
     lastTarget = target;
   }
@@ -339,10 +278,8 @@ window.addEventListener(
   "pagehide",
   () => {
     closed = true;
-    clearTimeout(connectTimer);
     cancelAnimationFrame(raf);
-    socket?.close();
-    bridge.dispose();
+    match.dispose();
   },
   { once: true },
 );
