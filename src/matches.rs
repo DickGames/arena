@@ -532,7 +532,7 @@ async fn send(codec: &mut arena_wire::Codec, ws: &mut WebSocket, v: Value) -> bo
 }
 async fn upgrade(State(s): State<Service>, Path(id): Path<Uuid>, ws: WebSocketUpgrade) -> Response {
     let offered = |name: &str| ws.requested_protocols().any(|p| p == name);
-    let schema = if offered(arena_wire::SCHEMA) && offered(arena_wire::PROTOBUF) {
+    let schema = if offered(arena_wire::PROTOBUF) {
         if let Ok(Some(row)) = s.row(id).await {
             s.0.registry
                 .release(&row.release_id)

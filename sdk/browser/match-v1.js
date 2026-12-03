@@ -27,6 +27,7 @@ export function connectMatch({
     attempt = 0,
     committed = 0,
     next = 1;
+  let codec;
   let legacyJson = encoding === "json";
   let synced = false,
     disposed = false,
@@ -46,7 +47,7 @@ export function connectMatch({
     if (socket?.readyState === WebSocket.OPEN)
       socket.send(
         socket.protocol === PROTOBUF
-          ? encodeFrame(value)
+          ? codec.encode(value)
           : JSON.stringify(value),
       );
   }
@@ -66,6 +67,7 @@ export function connectMatch({
     const ws = legacyJson
       ? new WebSocket(url)
       : new WebSocket(url, [PROTOBUF, JSON_PROTOCOL]);
+    codec = new WireCodec();
     ws.binaryType = "arraybuffer";
     let opened = false;
     socket = ws;
@@ -75,13 +77,28 @@ export function connectMatch({
       send({ type: "auth", ticket: context.ticket, protocol: 2 });
     };
     ws.onmessage = (event) => {
+      if (socket !== ws) return;
       let message;
       try {
         message =
           ws.protocol === PROTOBUF
-            ? decodeFrame(event.data)
+            ? codec.decode(event.data)
             : JSON.parse(event.data);
       } catch {
+        if (ws.protocol === PROTOBUF) {
+          legacyJson = true;
+          ws.close(4000, "retry JSON");
+        }
+        return;
+      }
+      if (message.type === "schema") {
+        if (
+          message.matchId !== context.matchId ||
+          (context.release && message.release !== context.release)
+        ) {
+          dispose();
+          onStatus("Версия матча не совпадает");
+        }
         return;
       }
       if (socket !== ws || message.matchId !== context.matchId) return;
@@ -240,33 +257,8 @@ const kinds = [
   "error",
   "signal",
   "reaction",
+  "schema",
 ];
-const fields = [
-  "",
-  "type",
-  "matchId",
-  "ticket",
-  "protocol",
-  "seq",
-  "payload",
-  "tick",
-  "ack",
-  "view",
-  "result",
-  "status",
-  "reason",
-  "gameId",
-  "release",
-  "score",
-  "code",
-  "expectedSeq",
-  "seat",
-  "teamOnly",
-  "signal",
-  "emoji",
-];
-const integers = new Set([1, 4, 5, 7, 8, 17, 18, 19]),
-  dynamic = new Set([6, 9, 10, 15]);
 const utf8 = new TextEncoder(),
   text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 function check(ok) {
@@ -293,52 +285,6 @@ function field(out, id, wire, value) {
   if (wire === 0) return uint(out, value);
   if (wire === 2) uint(out, value.length);
   for (const b of value) out.push(b);
-}
-function encodeValue(v, d = 0) {
-  check(d <= 24);
-  const out = [];
-  if (v === null) field(out, 1, 0, 1);
-  else if (typeof v === "boolean") field(out, 2, 0, +v);
-  else if (typeof v === "bigint" || Number.isInteger(v)) {
-    check(typeof v === "bigint" || Number.isSafeInteger(v));
-    if (v < 0) field(out, 3, 0, -2n * BigInt(v) - 1n);
-    else field(out, 4, 0, v);
-  } else if (typeof v === "number") {
-    check(Number.isFinite(v));
-    const bytes = new Uint8Array(8);
-    new DataView(bytes.buffer).setFloat64(0, v, true);
-    field(out, 5, 1, bytes);
-  } else if (typeof v === "string") field(out, 6, 2, utf8.encode(v));
-  else if (Array.isArray(v)) {
-    const list = [];
-    for (const x of v) field(list, 1, 2, encodeValue(x, d + 1));
-    field(out, 7, 2, list);
-  } else {
-    check(typeof v === "object");
-    const map = [];
-    for (const [k, x] of Object.entries(v)) {
-      if (x === undefined) continue;
-      const entry = [];
-      field(entry, 1, 2, utf8.encode(k));
-      field(entry, 2, 2, encodeValue(x, d + 1));
-      field(map, 1, 2, entry);
-    }
-    field(out, 8, 2, map);
-  }
-  return out;
-}
-export function encodeFrame(frame) {
-  const out = [],
-    kind = kinds.indexOf(frame.type);
-  check(kind > 0);
-  field(out, 1, 0, kind);
-  for (let i = 2; i < fields.length; i++) {
-    const v = frame[fields[i]];
-    if (v === undefined) continue;
-    if (integers.has(i)) field(out, i, 0, i === 19 ? +v : v);
-    else field(out, i, 2, dynamic.has(i) ? encodeValue(v) : utf8.encode(v));
-  }
-  return Uint8Array.from(out);
 }
 function* entries(bytes) {
   let at = 0;
@@ -372,67 +318,273 @@ function* entries(bytes) {
     yield [id, wire, data];
   }
 }
-function decodeValue(bytes, d = 0) {
-  check(d <= 24);
-  let v;
-  for (const [i, w, x] of entries(bytes)) {
-    if (i > 8) continue;
-    check(w === (i <= 4 ? 0 : i === 5 ? 1 : 2));
-    if (i === 1) v = null;
-    if (i === 2) v = x !== 0n;
-    if (i === 3) v = compact((x >> 1n) ^ -(x & 1n));
-    if (i === 4) v = compact(x);
-    if (i === 5) {
-      v = new DataView(x.buffer, x.byteOffset, 8).getFloat64(0, true);
-      check(Number.isFinite(v));
-    }
-    if (i === 6) v = text.decode(x);
-    if (i === 7 || i === 8) {
-      const items = [];
-      for (const [j, t, b] of entries(x)) {
-        if (j !== 1) continue;
-        check(t === 2);
-        if (i === 7) {
-          items.push(decodeValue(b, d + 1));
-          continue;
-        }
-        let key = "",
-          value;
-        for (const [k, u, z] of entries(b)) {
-          if (k === 1) {
-            check(u === 2);
-            key = text.decode(z);
-          }
-          if (k === 2) {
-            check(u === 2);
-            value = decodeValue(z, d + 1);
-          }
-        }
-        check(value !== undefined);
-        items.push([key, value]);
-      }
-      v = i === 7 ? items : Object.fromEntries(items);
-    }
-  }
-  check(v !== undefined);
-  return v;
+const envelope = {
+  Frame: {
+    type: [1, "uint32"],
+    matchId: [2, "string"],
+    ticket: [3, "string"],
+    protocol: [4, "uint32"],
+    seq: [5, "uint64"],
+    payload: [6, "bytes"],
+    tick: [7, "uint64"],
+    ack: [8, "uint64"],
+    view: [9, "bytes"],
+    result: [10, "bytes"],
+    status: [11, "string"],
+    reason: [12, "string"],
+    gameId: [13, "string"],
+    release: [14, "string"],
+    score: [15, "uint32[]"],
+    code: [16, "string"],
+    expectedSeq: [17, "uint64"],
+    seat: [18, "uint32"],
+    teamOnly: [19, "bool"],
+    signal: [20, "string"],
+    emoji: [21, "string"],
+    schema: [22, "Schema"],
+    round: [23, "bytes"],
+    nullResult: [24, "bool"],
+  },
+  Schema: { records: [1, "Record*"] },
+  Record: { name: [1, "string"], fields: [2, "Field*"] },
+  Field: { name: [1, "string"], number: [2, "uint32"], type: [3, "string"] },
+};
+function wire(t) {
+  if (t === "double") return 1;
+  if (t === "float") return 5;
+  return /^(bool|[su]int(32|64)|uint(32|64))$/.test(t) ? 0 : 2;
 }
-export function decodeFrame(input) {
-  const frame = {};
-  for (const [i, w, x] of entries(new Uint8Array(input))) {
-    if (i >= fields.length) continue;
-    check(w === (integers.has(i) ? 0 : 2));
-    frame[fields[i]] =
-      w === 0
-        ? i === 1
-          ? kinds[Number(x)]
-          : i === 19
-            ? x !== 0n
-            : compact(x)
-        : dynamic.has(i)
-          ? decodeValue(x)
-          : text.decode(x);
+function integer(t, x) {
+  if (t === "bool") {
+    check(typeof x === "boolean");
+    return +x;
   }
-  check(frame.type);
-  return frame;
+  check(typeof x === "bigint" || Number.isSafeInteger(x));
+  const n = BigInt(x),
+    signed = t.startsWith("s");
+  const bits = t.endsWith("32") ? 32 : 64;
+  check((signed ? BigInt.asIntN(bits, n) : BigInt.asUintN(bits, n)) === n);
+  return signed ? (n < 0n ? -2n * n - 1n : 2n * n) : n;
+}
+function pack(schema, t, v, d = 0) {
+  check(d <= 24);
+  const w = wire(t);
+  if (w === 0) return integer(t, v);
+  if (w === 1 || w === 5) {
+    check(Number.isFinite(v));
+    const b = new Uint8Array(w === 1 ? 8 : 4);
+    const view = new DataView(b.buffer);
+    if (w === 1) view.setFloat64(0, v, true);
+    else {
+      check(Number.isFinite(Math.fround(v)));
+      view.setFloat32(0, v, true);
+    }
+    return b;
+  }
+  if (t === "string") {
+    check(typeof v === "string");
+    return utf8.encode(v);
+  }
+  if (t === "bytes") return v;
+  const out = [];
+  const add = (id, type, x) =>
+    field(out, id, wire(type), pack(schema, type, x, d + 1));
+  if (t.endsWith("?")) {
+    if (v !== null) add(1, t.slice(0, -1), v);
+  } else if (t.endsWith("[]")) {
+    check(Array.isArray(v));
+    const inner = t.slice(0, -2),
+      w = wire(inner);
+    if (w === 2) {
+      for (const x of v) add(1, inner, x);
+    } else if (v.length) {
+      const packed = [];
+      for (const x of v) {
+        const b = pack(schema, inner, x, d + 1);
+        if (w === 0) uint(packed, b);
+        else packed.push(...b);
+      }
+      field(out, 1, 2, packed);
+    }
+  } else {
+    check(Object.hasOwn(schema, t) && v !== null && typeof v === "object");
+    for (const [key, x] of Object.entries(v)) {
+      if (x === undefined) continue;
+      check(Object.hasOwn(schema[t], key));
+      const [id, type] = schema[t][key];
+      if (type.endsWith("*")) {
+        for (const y of x) add(id, type.slice(0, -1), y);
+      } else add(id, type, x);
+    }
+  }
+  return Uint8Array.from(out);
+}
+function* packedValues(b, w) {
+  for (let i = 0; i < b.length;) {
+    if (w === 0) {
+      let n = 0n,
+        shift = 0n;
+      for (;;) {
+        check(i < b.length && shift < 70n);
+        const x = b[i++];
+        n |= BigInt(x & 127) << shift;
+        if (x < 128) break;
+        shift += 7n;
+      }
+      check(n <= 0xffffffffffffffffn);
+      yield n;
+    } else {
+      const size = w === 1 ? 8 : 4;
+      check(i + size <= b.length);
+      yield b.subarray(i, i + size);
+      i += size;
+    }
+  }
+}
+function unpack(schema, t, w, b, d = 0) {
+  check(d <= 24 && wire(t) === w);
+  if (w === 0) {
+    if (t === "bool") return b !== 0n;
+    const n = t.startsWith("s") ? (b >> 1n) ^ -(b & 1n) : b;
+    integer(t, n);
+    return compact(n);
+  }
+  if (w === 1 || w === 5) {
+    const view = new DataView(b.buffer, b.byteOffset, b.length);
+    const n = w === 1 ? view.getFloat64(0, true) : view.getFloat32(0, true);
+    check(Number.isFinite(n));
+    return n;
+  }
+  if (t === "string") return text.decode(b);
+  if (t === "bytes") return b;
+  if (t.endsWith("?")) {
+    let value = null;
+    for (const [i, u, x] of entries(b))
+      if (i === 1) value = unpack(schema, t.slice(0, -1), u, x, d + 1);
+    return value;
+  }
+  if (t.endsWith("[]")) {
+    const a = [],
+      inner = t.slice(0, -2),
+      iw = wire(inner);
+    for (const [i, u, x] of entries(b)) {
+      if (i !== 1) continue;
+      if (u === 2 && iw !== 2) {
+        for (const y of packedValues(x, iw))
+          a.push(unpack(schema, inner, iw, y, d + 1));
+      } else a.push(unpack(schema, inner, u, x, d + 1));
+    }
+    return a;
+  }
+  check(Object.hasOwn(schema, t));
+  const out = Object.create(null),
+    byId = new Map();
+  for (const [name, [id, type]] of Object.entries(schema[t])) {
+    byId.set(id, [name, type]);
+    if (type.endsWith("*")) out[name] = [];
+  }
+  for (const [id, u, x] of entries(b)) {
+    const spec = byId.get(id);
+    if (!spec) continue;
+    const [name, type] = spec;
+    if (type.endsWith("*"))
+      out[name].push(unpack(schema, type.slice(0, -1), u, x, d + 1));
+    else out[name] = unpack(schema, type, u, x, d + 1);
+  }
+  return { ...out };
+}
+export class WireCodec {
+  schema = null;
+  matchId = undefined;
+  round = undefined;
+  encode(message) {
+    const f = { ...message, type: kinds.indexOf(message.type) };
+    check(f.type > 0);
+    if (f.type === 10) {
+      this.schema = f.wireSchema;
+      this.matchId = f.matchId;
+      this.round = undefined;
+      f.schema = {
+        records: Object.entries(this.schema).map(([name, record]) => ({
+          name,
+          fields: Object.entries(record).map(([name, [number, type]]) => ({
+            name,
+            number,
+            type,
+          })),
+        })),
+      };
+      delete f.wireSchema;
+    } else if (f.type !== 1) {
+      check(this.schema);
+      if (f.matchId === this.matchId) delete f.matchId;
+      if (f.payload !== undefined)
+        f.payload = pack(this.schema, "Input", f.payload);
+      if (f.result === null) {
+        delete f.result;
+        f.nullResult = true;
+      } else if (f.result !== undefined)
+        f.result = pack(this.schema, "Result", f.result);
+      if (f.view !== undefined) {
+        const view = { ...f.view };
+        delete view.spectatorView;
+        if (this.schema.Round) {
+          const round = {};
+          for (const key of Object.keys(this.schema.Round)) {
+            if (Object.hasOwn(view, key)) {
+              round[key] = view[key];
+              delete view[key];
+            }
+          }
+          const bytes = pack(this.schema, "Round", round);
+          if (
+            !this.round ||
+            bytes.length !== this.round.length ||
+            bytes.some((x, i) => x !== this.round[i])
+          )
+            f.round = bytes;
+          this.round = bytes;
+        }
+        f.view = pack(this.schema, "View", view);
+      }
+    }
+    return pack(envelope, "Frame", f);
+  }
+  decode(input) {
+    const f = unpack(envelope, "Frame", 2, new Uint8Array(input));
+    f.type = kinds[f.type];
+    check(f.type);
+    if (f.type === "schema") {
+      this.schema = Object.fromEntries(
+        f.schema.records.map((r) => [
+          r.name,
+          Object.fromEntries(r.fields.map((x) => [x.name, [x.number, x.type]])),
+        ]),
+      );
+      check(this.schema.Input && this.schema.View && this.schema.Result);
+      this.matchId = f.matchId;
+      this.round = undefined;
+      f.wireSchema = this.schema;
+      delete f.schema;
+    } else if (f.type !== "auth") {
+      check(this.schema);
+      if (["state", "ack", "finished", "signal", "reaction"].includes(f.type))
+        f.matchId ??= this.matchId;
+      if (f.payload !== undefined)
+        f.payload = unpack(this.schema, "Input", 2, f.payload);
+      if (f.result !== undefined)
+        f.result = unpack(this.schema, "Result", 2, f.result);
+      if (f.nullResult) {
+        f.result = null;
+        delete f.nullResult;
+      }
+      if (f.round !== undefined) {
+        this.round = unpack(this.schema, "Round", 2, f.round);
+        delete f.round;
+      }
+      if (f.view !== undefined)
+        f.view = { ...unpack(this.schema, "View", 2, f.view), ...this.round };
+    }
+    return f;
+  }
 }

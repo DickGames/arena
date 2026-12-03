@@ -5,7 +5,6 @@ use prost::Message;
 use schema::Schema;
 use serde_json::{json, Value as V};
 pub const PROTOBUF: &str = "arena.protobuf.v1";
-pub const SCHEMA: &str = "arena.schema.v1";
 pub const JSON: &str = "arena.json.v1";
 const KINDS: [&str; 11] = [
     "", "auth", "input", "leave", "state", "ack", "finished", "error", "signal", "reaction",
