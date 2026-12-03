@@ -5,6 +5,8 @@ export function connectMatch({
   refreshContext,
   onContext,
   onReaction,
+  onInputSent,
+  onAck,
   onSignal,
   onState,
   onFinished,
@@ -110,6 +112,7 @@ export function connectMatch({
       }
       if (message.type !== "state" && message.type !== "ack") return;
       if (Number.isSafeInteger(message.ack)) {
+        onAck?.(message.ack);
         committed = Math.max(committed, message.ack);
         next = Math.max(next, committed + 1);
         for (const seq of pending.keys())
@@ -233,6 +236,7 @@ export function connectMatch({
       }
       next++;
       pending.set(seq, payload);
+      onInputSent?.(seq);
       return true;
     },
     leave() {

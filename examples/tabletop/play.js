@@ -1,3 +1,4 @@
+import { localBot, connectWithDiagnostics } from "./local.js";
 import { fleetUI } from "./fleet.js";
 import { game, title } from "./game.js";
 const sdk = window.DickGames,
@@ -6,6 +7,15 @@ document.body.classList.toggle("portal", sdk?.target === "portal");
 const connectMatch =
   mp?.connectMatch ?? (await import("/sdk/match-v1.js")).connectMatch;
 const query = new URLSearchParams(location.search);
+const practice = ({ firstSeat } = {}) =>
+  localBot({
+    tickHz: game === "quiz" ? 1 : 0,
+    firstSeat:
+      firstSeat ??
+      (["tic-tac-toe", "battleship"].includes(game)
+        ? crypto.getRandomValues(new Uint8Array(1))[0] % 2
+        : 0),
+  });
 const embedded =
   !mp && (window.parent !== window || query.get("native") === "1");
 const $ = (id) => document.getElementById(id),
@@ -88,6 +98,11 @@ async function join(action) {
     status("Подключаемся…");
   }
   try {
+    if (action === "bot" && query.get("arena") !== "server") {
+      const context = await practice({ firstSeat });
+      if (current === generation) start(context);
+      return;
+    }
     const data = await lobby(action);
     if (current !== generation) return;
     if (data.context) return start(data.context);
@@ -127,7 +142,9 @@ async function portal(rematch = false, invite) {
   reset();
   status("Выберите соперника");
   try {
-    start(await mp.openLobby({ title, code: invite, rematch }));
+    start(
+      await mp.openLobby({ title, code: invite, rematch, localBot: practice }),
+    );
   } catch {
     status("Партия не началась");
     button("Открыть лобби", () => portal());
@@ -381,13 +398,13 @@ function start(context) {
   document.body.classList.add("playing");
   $("exit").hidden = false;
   let started = false;
-  connection = connectMatch({
+  connection = connectWithDiagnostics(connectMatch, {
     context,
     onContext(c) {
       watching = !!c.spectator;
       if (mp && !watching && !started) {
         started = true;
-        sdk.startRun();
+        sdk.startRun(c.local ? "training" : "normal");
       }
     },
     onState: render,

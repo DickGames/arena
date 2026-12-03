@@ -32,3 +32,15 @@ Begin with quick match, private rooms, invitation codes, readiness, reconnect an
 Use the same rules release for an Engine client and a plain Web client in one match. Test joining, ordering, private views, disconnect, recovery, final score and rematch. Keep language-neutral fixtures for every supported protocol version. Add Unity and Godot to the supported matrix only after real exported clients pass these checks.
 
 [External allocation and result delivery](providers.md) are optional server integrations.
+
+## Local bot sessions
+
+Run `node sdk/browser/build-local.mjs component.wasm client` after compiling the normal match-rules v1 component. Ship the three generated browser assets together. The extractor accepts a single self-contained core reactor. Components requiring host imports such as server map reads cannot run in this adapter. Only ship rules safe to distribute publicly.
+
+Use `await localBot({tickHz,firstSeat})` from the generated local.js. Supply the returned context to `connectWithDiagnostics(connectMatch,options)`. The default asset is adjacent rules.wasm. Each match gets a new instance, seed, seat 0 and a bot at seat 1. The same init/advance/view ABI drives turn-based games (0 Hz), timers and fixed-step simulation. Hidden tabs pause. There is no ticket, persistence, spectator service or trusted result. Local play requires the client assets to have loaded. No socket fallback occurs on failure.
+
+The optional stats=1 overlay reports browser frame cadence, observed tick progression and input acknowledgement latency. HTTP RTT is a separate uncached HEAD probe on the selected host, including HTTP overhead. Δ RTT is the absolute difference between consecutive probes. Neither measures one-way delay. The overlay helper is a licensed snapshot of Engine web/diagnostics.js.
+
+## Regional routing (design only)
+
+Today there is one deployment. Keep matchmaking and invitations global. A future lobby can rank healthy compatible regions by the highest measured player RTT, then capacity. Select once when forming the match. Store region, owner and immutable release with the match. Return the selected wsUrl in the existing context. Rejoins, spectators and renewed tickets resolve the same assignment. A region must have the pinned rules before accepting a match. Drain existing games during maintenance. Never silently move live state or convert a ranked match into local practice. Local bots bypass region selection entirely.
