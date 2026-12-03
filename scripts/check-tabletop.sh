@@ -12,7 +12,7 @@ export DG_FIXTURE_PORT=${DG_FIXTURE_PORT:-56104}
 export DG_MATCH_URL="http://127.0.0.1:$DG_FIXTURE_PORT"
 export DG_LOBBY_ORIGIN="$DG_MATCH_URL" DG_CLUB_URL="$DG_MATCH_URL"
 export DG_LOBBY_GAMES=tic-tac-toe,battleship,cards,quiz
-export DG_LOBBY_SPECTATORS="$DG_LOBBY_GAMES"
+export DG_LOBBY_BOTS="$DG_LOBBY_GAMES" DG_LOBBY_SPECTATORS="$DG_LOBBY_GAMES"
 DG_ADMIN_TOKEN=$(openssl rand -hex 32)
 DG_TICKET_SECRET=$(openssl rand -hex 32)
 export DG_ADMIN_TOKEN DG_TICKET_SECRET
@@ -39,4 +39,4 @@ else
   npm install --prefix "$tmp" --no-audit --no-fund playwright-core@1.65.2
   cd "$tmp"
 fi
-ARENA_WATCH=1 node "$testfile" "$DG_MATCH_URL" "$engine/target/debug/examples/arena_table" "${ids[@]}"
+ARENA_BOTS=1 ARENA_WATCH=1 node "$testfile" "$DG_MATCH_URL" "$engine/target/debug/examples/arena_table" "${ids[@]}"

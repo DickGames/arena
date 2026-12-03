@@ -39,7 +39,7 @@ jobs:
           ref: 24fa74ccdfa2d634990fd5d22e267b5c7ad81ece
           path: engine
       - run: scripts/check-engine.sh engine
-      - name: Play four matches with Chrome, spectators and the Engine seat
+      - name: Play browser, bot, spectator and mixed transport matches with Engine
         timeout-minutes: 12
         run: |
           psql "$DG_MATCH_TEST_DATABASE_URL" -c 'CREATE DATABASE tabletop'

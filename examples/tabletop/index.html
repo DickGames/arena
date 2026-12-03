@@ -1,94 +1,20 @@
 <!doctype html>
-<html lang="en">
+<html lang="ru">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>Arena table</title>
-    <style>
-      * {
-        box-sizing: border-box;
-      }
-      body {
-        margin: 0;
-        background: #142c32;
-        color: #fff9e9;
-        font: 17px/1.45 system-ui;
-      }
-      main {
-        max-width: 32rem;
-        padding: clamp(16px, 6vw, 40px);
-        margin: auto;
-      }
-      header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        letter-spacing: 0.15em;
-        color: #9bdfcf;
-        font-size: 0.77rem;
-      }
-      h1 {
-        font: normal clamp(34px, 9vw, 58px) / 1.1 Georgia;
-        margin: 0.65em 0 0.35em;
-      }
-      p {
-        margin: 0.8rem 0;
-      }
-      button,
-      input {
-        font: inherit;
-        padding: 0.65em;
-        border-radius: 9px;
-        border: 1px solid #84aea6;
-        margin: 3px;
-        min-height: 46px;
-        max-width: 100%;
-      }
-      button {
-        cursor: pointer;
-        background: #ffe2a0;
-        color: #142c32;
-        font-weight: 650;
-      }
-      button:disabled {
-        opacity: 0.8;
-        cursor: default;
-        background: #315158;
-        color: white;
-      }
-      button:focus-visible,
-      input:focus-visible {
-        outline: 3px solid coral;
-      }
-      header button {
-        background: transparent;
-        color: white;
-      }
-      section {
-        display: grid;
-        gap: 3px;
-        grid-template-columns: repeat(var(--columns), 1fr);
-      }
-      section button {
-        aspect-ratio: 1;
-        font-size: clamp(18px, 5vw, 30px);
-        padding: 0;
-      }
-      small {
-        color: #9bdfcf;
-      }
-      #status {
-        min-height: 1.5em;
-        color: #ffe2a0;
-      }
-      input {
-        width: 10em;
-      }
-    </style>
+    <meta
+      name="viewport"
+      content="width=device-width,initial-scale=1,viewport-fit=cover"
+    />
+    <title>Игровой стол</title>
+    <link rel="stylesheet" href="./table.css" />
   </head>
   <body>
     <main>
-      <header>ARENA / TABLES <button id="exit">Leave</button></header>
+      <header>
+        <strong id="brand"></strong><button id="exit">В меню</button>
+      </header>
+      <div id="art" aria-hidden="true"></div>
       <h1></h1>
       <p id="hint"></p>
       <p id="status" role="status"></p>

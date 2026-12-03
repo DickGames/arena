@@ -1,48 +1,74 @@
-import { connectMatch } from "/sdk/match-v1.js";
 import { game, title } from "./game.js";
-const $ = (id) => document.getElementById(id);
-const table = $("table");
-document.title = document.querySelector("h1").textContent = title;
-$("hint").textContent = {
-  "tic-tac-toe": "Place three marks in a line. Player 1 uses ×.",
-  battleship:
-    "Find three hidden boats. Each occupies one square. A red dot marks a hit.",
-  cards:
-    "Choose one card secretly. Higher wins a point. Each card can be played once.",
-  quiz: "Five questions. Choose before the clock runs out. Each correct answer earns one point.",
-}[game];
-const status = (text) => ($("status").textContent = text);
+const sdk = window.DickGames,
+  mp = sdk?.multiplayer;
+const connectMatch =
+  mp?.connectMatch ?? (await import("/sdk/match-v1.js")).connectMatch;
+const query = new URLSearchParams(location.search);
 const embedded =
-  window.parent !== window ||
-  new URLSearchParams(location.search).get("native") === "1";
+  !mp && (window.parent !== window || query.get("native") === "1");
+const $ = (id) => document.getElementById(id),
+  table = $("table");
+const [art, hint] = {
+  "tic-tac-toe": [
+    "×○",
+    "Соберите три знака в ряд по горизонтали, вертикали или диагонали. Крестики ходят первыми.",
+  ],
+  battleship: [
+    "⚓≈",
+    "Найдите три корабля соперника быстрее него. Каждый занимает одну клетку. Ходы чередуются.",
+  ],
+  cards: [
+    "7♦",
+    "Выберите карту втайне от соперника. Старшая приносит очко, обе уходят со стола. Выиграйте три из пяти раундов.",
+  ],
+  quiz: [
+    "?✦",
+    "Пять вопросов, по 15 секунд на ответ. За каждый верный ответ вы получите одно очко.",
+  ],
+}[game];
+document.documentElement.dataset.game = game;
+document.title = document.querySelector("h1").textContent = title;
+$("brand").textContent = game === "quiz" ? "2–8 игроков" : "Два игрока";
+$("hint").textContent = hint;
+for (const c of art) element("b", c, $("art"));
+const status = (text) => ($("status").textContent = text);
 let connection,
   member,
   code,
   timer,
+  latest,
   ended = false,
   seats = 2,
-  generation = 0;
-function element(tag, text, parent = table) {
-  const node = document.createElement(tag);
-  node.textContent = text;
-  parent.append(node);
-  return node;
+  generation = 0,
+  watching = false;
+function element(tag, text, parent = table, cls = "") {
+  const n = document.createElement(tag);
+  n.textContent = text;
+  n.className = cls;
+  parent.append(n);
+  return n;
 }
-function button(label, click, disabled = false, parent = table) {
-  const b = element("button", label, parent);
+function button(label, click, disabled = false, parent = table, cls = "") {
+  const b = element("button", label, parent, cls);
   b.disabled = disabled;
   b.onclick = click;
   return b;
 }
 async function lobby(action) {
   const current = generation;
-  const response = await fetch("/lobby", {
+  const r = await fetch("/lobby", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ game, action, member, code, seats }),
+    body: JSON.stringify({
+      game,
+      action,
+      member,
+      code,
+      seats: action === "bot" ? 2 : seats,
+    }),
   });
-  if (!response.ok) throw Error("Lobby unavailable (" + response.status + ").");
-  const data = await response.json();
+  if (!r.ok) throw Error("Комната недоступна");
+  const data = await r.json();
   if (current !== generation) return {};
   member = data.member ?? member;
   code = data.code ?? code;
@@ -51,189 +77,350 @@ async function lobby(action) {
 async function join(action) {
   const current = generation;
   clearTimeout(timer);
-  table.replaceChildren();
-  status("Finding a seat…");
+  if (action !== "poll") {
+    table.replaceChildren();
+    status("Подключаемся…");
+  }
   try {
     const data = await lobby(action);
     if (current !== generation) return;
-    if (data.context) {
-      start(data.context);
-      return;
+    if (data.context) return start(data.context);
+    if (data.status !== "waiting") throw Error();
+    status("Ждём соперника · " + code);
+    if (action !== "poll") {
+      button("Скопировать код", async (e) => {
+        try {
+          await navigator.clipboard.writeText(code);
+          e.target.textContent = "Код скопирован";
+        } catch {
+          status("Скопируйте код · " + code);
+        }
+      });
+      button("Отмена", leave);
     }
-    if (data.status !== "waiting") throw Error("Room closed.");
-    status("Waiting for another player" + (code ? " · " + code : ""));
-    button("Cancel", async () => {
-      clearTimeout(timer);
-      await lobby("cancel").catch(() => {});
-      menu();
-    });
-    timer = setTimeout(() => join("poll"), 1500);
-  } catch (err) {
+    timer = setTimeout(() => join("poll"), 1200);
+  } catch {
     if (current === generation) {
       menu();
-      status(err.message);
+      status("Не удалось подключиться. Проверьте код или попробуйте ещё раз.");
     }
   }
 }
-let watching = false;
-function menu() {
-  watching = false;
+function reset() {
   generation++;
   clearTimeout(timer);
-  member = code = undefined;
+  member = code = latest = undefined;
+  watching = ended = false;
   table.replaceChildren();
-  status("Choose how to play");
+  delete table.dataset.round;
+  document.body.classList.remove("playing");
+  $("exit").hidden = true;
+}
+async function portal(rematch = false, invite) {
+  connection?.dispose();
+  reset();
+  status("Выберите соперника");
+  try {
+    start(await mp.openLobby({ title, code: invite, rematch }));
+  } catch {
+    status("Партия не началась");
+    button("Открыть лобби", () => portal());
+  }
+}
+function menu() {
+  if (mp) return portal();
+  reset();
+  status("С кем сыграем?");
+  button("Играть с компьютером", () => join("bot"), false, table, "primary");
   if (game === "quiz") {
-    const label = element("label", "Players ");
+    const label = element("label", "Игроков в комнате ");
     const select = element("select", "", label);
     for (let n = 2; n <= 8; n++) element("option", n, select);
     select.value = seats;
     select.onchange = () => (seats = Number(select.value));
-    element("p", "");
   }
-  button("Quick match", () => join("quick"));
-  button("Create room", () => join("create"));
-  element("p", "Have a room code?");
+  button("Быстрый матч", () => join("quick"));
+  button("Создать комнату", () => join("create"));
+  element("p", "Есть код комнаты?");
   const input = element("input", "");
-  input.placeholder = "Room code";
-  input.setAttribute("aria-label", "Room code");
-  button("Join", () => {
-    code = input.value.trim();
-    if (code) join("join");
-  });
-  button("Watch", () => {
-    code = input.value.trim();
-    if (code) join("watch");
-  });
+  input.placeholder = "Код комнаты";
+  input.ariaLabel = input.placeholder;
+  input.autocapitalize = "characters";
+  function enter(action) {
+    code = input.value.trim().toUpperCase();
+    if (code) join(action);
+    else input.focus();
+  }
+  input.onkeydown = (e) => {
+    if (e.key === "Enter") enter("join");
+  };
+  const row = element("div", "", table, "scores");
+  button("Войти", () => enter("join"), false, row);
+  button("Смотреть", () => enter("watch"), false, row);
+}
+function name(i) {
+  return i === latest?.botSeat
+    ? "Компьютер"
+    : i === latest?.seat
+      ? "Вы"
+      : "Игрок " + (i + 1);
+}
+function score(points) {
+  const row = element("div", "", table, "scores");
+  points.forEach((s, i) => element("span", name(i) + " · " + s, row));
 }
 function render(v) {
   if (ended) return;
-  const active = v.phase === "live";
-  const mine = !v.spectator && v.turn === v.seat;
+  latest = v;
+  watching = !!v.spectator;
+  const active = v.phase === "live",
+    mine = !watching && v.turn === v.seat;
   const choose = (choice) => connection.sendInput({ round: v.round, choice });
+  const who = watching
+    ? "Наблюдение"
+    : game === "tic-tac-toe"
+      ? "Ваш знак " + ["×", "○"][v.seat]
+      : v.botSeat != null
+        ? "С компьютером"
+        : "Игрок " + (v.seat + 1);
   status(
-    (v.spectator ? "Watching" : "Player " + (v.seat + 1)) +
+    who +
       " · " +
       (!active
-        ? "Waiting for players"
+        ? "Ждём игроков"
         : v.turn != null
           ? mine
-            ? "Your turn"
-            : v.spectator
-              ? "Turn · Player " + (v.turn + 1)
-              : "Opponent’s turn"
-          : "Round " + (v.round + 1) + " of 5"),
+            ? "Ваш ход"
+            : watching
+              ? "Ходит игрок " + (v.turn + 1)
+              : "Ход соперника"
+          : "Раунд " + (v.round + 1) + " из 5"),
   );
-  const focused = document.activeElement?.ariaLabel;
+  const focus = document.activeElement?.ariaLabel;
   table.replaceChildren();
-  if (v.score) element("p", "Points · " + v.score.join(" / "));
-  function grid(cells, width, labels, canPlay) {
-    const g = element("section", "");
+  table.dataset.round = v.round;
+  if (v.score) score(v.score);
+  function grid(cells, width, labels, canPlay, heading) {
+    const parent = heading ? element("div", "", table, "sea") : table;
+    if (heading) element("p", heading, parent);
+    const g = element("section", "", parent);
     g.style.setProperty("--columns", width);
     cells.forEach((cell, i) => {
-      const label = labels(cell, i);
-      const b = button(
-        label,
-        () => choose(i),
-        !active || !canPlay || cell !== 0,
-        g,
-      );
-      b.ariaLabel = "Square " + (i + 1) + " " + label;
+      const label = labels(cell, i),
+        b = button(
+          label,
+          () => choose(i),
+          !active || !canPlay || cell !== 0,
+          g,
+        );
+      b.dataset.mark = cell;
+      b.ariaLabel =
+        "Клетка " +
+        (i + 1) +
+        " " +
+        {
+          "": "свободна",
+          "×": width === 3 ? "крестик" : "попадание",
+          "○": "нолик",
+          "≈": "мимо",
+          "◆": "корабль",
+          "·": "не проверена",
+        }[label];
     });
   }
-  if (game === "tic-tac-toe") grid(v.board, 3, (c) => ["·", "×", "○"][c], mine);
+  if (game === "tic-tac-toe") grid(v.board, 3, (c) => ["", "×", "○"][c], mine);
   if (game === "battleship") {
-    element("p", v.spectator ? "Player 2 waters" : "Opponent’s waters");
-    grid(v.target, 4, (c) => ["·", "≈", "🔴"][c], mine);
-    element("p", v.spectator ? "Player 1 waters" : "Your fleet");
+    grid(
+      v.target,
+      4,
+      (c) => ["·", "≈", "×"][c],
+      mine,
+      watching ? "Флот второго игрока" : "Поле соперника",
+    );
     grid(
       v.home,
       4,
-      (c, i) => (c === 2 ? "🔴" : v.fleet?.includes(i) ? "◆" : c ? "≈" : "·"),
+      (c, i) => (c === 2 ? "×" : v.fleet?.includes(i) ? "◆" : c ? "≈" : "·"),
       false,
+      watching ? "Флот первого игрока" : "Ваш флот",
+    );
+    element(
+      "small",
+      "× попадание   ·   ≈ мимо" + (watching ? "" : "   ·   ◆ корабль"),
     );
   }
   if (game === "cards") {
     if (v.last[0] != null)
-      element("p", "Previous cards · " + v.last.join(" / "));
-    if (v.spectator) return;
-    if (v.otherReady) element("small", "Opponent has chosen.");
-    element("p", v.picked != null ? "You chose " + v.picked : "Your hand");
-    for (const c of v.hand)
-      button(c, () => choose(c), !active || v.picked != null);
-  }
-  if (game === "quiz") {
-    if (v.answer) element("small", "Previous answer · " + v.answer);
-    if (active) {
-      element("p", v.prompt + " · " + v.seconds + " s");
-      v.choices.forEach((c, i) => {
-        const b = button(
-          (v.picked === i ? "✓ " : "") + c,
-          () => choose(i),
-          !!v.spectator || v.picked != null,
-        );
-        b.ariaLabel = c;
-      });
+      element(
+        "p",
+        "Прошлый раунд · " +
+          v.last.map((c, i) => name(i) + " " + c).join(" / "),
+      );
+    if (!watching) {
+      const backs = element("div", "", table, "backs");
+      backs.ariaHidden = "true";
+      for (let i = 0; i < v.hand.length; i++) element("i", "♦", backs);
+      element(
+        "p",
+        v.picked != null
+          ? "Ваша карта — " + v.picked + ". Ждём соперника."
+          : v.otherReady
+            ? "Соперник готов. Выберите карту."
+            : "Выберите карту",
+      );
+      const hand = element("div", "", table, "hand");
+      for (const c of v.hand)
+        button(
+          c,
+          () => choose(c),
+          !active || v.picked != null,
+          hand,
+          c === v.picked ? "chosen" : "",
+        ).ariaLabel = "Карта " + c;
     }
   }
-  if (v.spectator && v.result) finish(v.result);
-  if (focused)
+  if (game === "quiz") {
+    if (v.answer) element("small", "Предыдущий ответ · " + v.answer);
+    if (active) {
+      element("h2", v.prompt);
+      const clock = element("progress", "");
+      clock.max = 15;
+      clock.value = v.seconds;
+      clock.ariaLabel = "Осталось секунд";
+      element(
+        "p",
+        (v.picked != null ? "Ответ принят · " : "") + v.seconds + " с",
+      );
+      const row = element("div", "", table, "answers");
+      v.choices.forEach(
+        (c, i) =>
+          (button(
+            (v.picked === i ? "✓ " : "") + c,
+            () => choose(i),
+            watching || v.picked != null,
+            row,
+            v.picked === i ? "chosen" : "",
+          ).ariaLabel = c),
+      );
+    }
+  }
+  if (v.result) finish(v.result);
+  if (focus)
     Array.from(table.querySelectorAll("button"))
-      .find((b) => b.ariaLabel === focused)
+      .find((b) => b.ariaLabel === focus)
       ?.focus({ preventScroll: true });
 }
 function finish(result) {
   if (ended) return;
   ended = true;
-  status(result?.reason || "Game over");
   const winners =
     result?.winners ?? (result?.winner != null ? [result.winner] : []);
-  element(
-    "p",
-    winners.length
-      ? "Winner · " + winners.map((i) => "Player " + (i + 1)).join(", ")
-      : "No winner",
+  const complete = result && ("winner" in result || "winners" in result);
+  status(
+    !complete
+      ? "Партия прервана"
+      : !winners.length
+        ? "Ничья"
+        : !watching && winners.includes(latest?.seat)
+          ? winners.length > 1
+            ? "Вы разделили первое место"
+            : "Вы победили!"
+          : "Победа · " + winners.map(name).join(", "),
   );
-  if (result?.score) element("p", "Final points · " + result.score.join(" / "));
-  if (result?.last) element("p", "Final cards · " + result.last.join(" / "));
-  if (result?.answer) element("p", "Final answer · " + result.answer);
+  if (!watching && mp) {
+    if (complete)
+      sdk.finish(
+        {
+          points:
+            result.score?.[latest?.seat] ??
+            Number(winners.includes(latest?.seat)),
+        },
+        "finished",
+      );
+    else sdk.abandon("interrupted");
+  }
+  if (result?.board)
+    table.querySelectorAll("section button").forEach((b, i) => {
+      b.dataset.mark = result.board[i];
+      b.textContent = ["", "×", "○"][result.board[i]];
+    });
+  if (result?.score) {
+    table.replaceChildren();
+    score(result.score);
+  }
+  if (result?.last)
+    element("p", "Последние карты · " + result.last.join(" / "));
+  if (result?.answer) element("p", "Последний ответ · " + result.answer);
   for (const b of table.querySelectorAll("button")) b.disabled = true;
   if (!embedded) {
     if (!watching)
-      button("Rematch", () => {
-        connection.dispose();
-        join("rematch");
-      });
-    button("New table", () => {
-      connection.dispose();
-      menu();
-    });
+      button(
+        "Ещё раз",
+        () => {
+          connection.dispose();
+          if (mp) portal(true);
+          else if (latest?.botSeat != null) {
+            reset();
+            join("bot");
+          } else join("rematch");
+        },
+        false,
+        table,
+        "primary",
+      );
+    button("Новая игра", leave);
   }
 }
 function start(context) {
   watching = !!context?.spectator;
   ended = false;
+  latest = undefined;
   table.replaceChildren();
-  status("Connecting…");
+  status("Подключаемся…");
+  document.body.classList.add("playing");
+  $("exit").hidden = false;
+  let started = false;
   connection = connectMatch({
     context,
+    onContext(c) {
+      watching = !!c.spectator;
+      if (mp && !watching && !started) {
+        started = true;
+        sdk.startRun();
+      }
+    },
     onState: render,
     onFinished: finish,
     onStatus: status,
-    refreshContext: context
-      ? async () => (await lobby(watching ? "watch" : "poll")).context
-      : undefined,
+    refreshContext: mp
+      ? () => mp.refreshContext()
+      : context
+        ? async () => (await lobby(watching ? "watch" : "poll")).context
+        : undefined,
   });
 }
-$("exit").onclick = () => {
-  clearTimeout(timer);
-  if (embedded) connection.returnToClub();
-  else {
-    if (watching) connection?.dispose();
-    else connection?.leave();
-    if (member && !watching) lobby("cancel").catch(() => {});
-    menu();
+function leave() {
+  if (embedded) {
+    connection?.returnToClub();
+    return;
   }
-};
-if (embedded) start();
-else menu();
+  if (watching || ended) connection?.dispose();
+  else {
+    connection?.leave();
+    if (mp) sdk.abandon("exit");
+  }
+  connection = undefined;
+  if (member && !watching) lobby("cancel").catch(() => {});
+  mp?.forgetRoom();
+  menu();
+}
+$("exit").textContent = embedded ? "В клуб" : "В меню";
+$("exit").onclick = leave;
+sdk?.ready();
+const invite = query.get("room") || undefined;
+if (mp) portal(false, invite);
+else if (embedded) start();
+else if (invite) {
+  code = invite;
+  join("join");
+} else menu();

@@ -1,0 +1,343 @@
+* {
+  box-sizing: border-box;
+}
+:root {
+  --bg: #14282c;
+  --light: #22524f;
+  --accent: #69efd0;
+  --second: #ff906e;
+  color-scheme: dark;
+  font: 17px/1.45 system-ui;
+  color: #fffaf1;
+  background: var(--bg);
+}
+:root[data-game="battleship"] {
+  --bg: #071e37;
+  --light: #124d78;
+  --accent: #7ce5ff;
+  --second: #ff925e;
+}
+:root[data-game="cards"] {
+  --bg: #092a25;
+  --light: #146354;
+  --accent: #ffcf69;
+  --second: #ff806d;
+}
+:root[data-game="quiz"] {
+  --bg: #231541;
+  --light: #593997;
+  --accent: #fff079;
+  --second: #c4aaff;
+}
+body {
+  margin: 0;
+  min-height: 100svh;
+  background:
+    radial-gradient(ellipse at 50% 20%, var(--light), transparent 74%),
+    repeating-linear-gradient(115deg, #fff1 0, transparent 1px 28px);
+  padding: max(12px, env(safe-area-inset-top)) 14px
+    max(24px, env(safe-area-inset-bottom));
+}
+main {
+  max-width: 620px;
+  margin: auto;
+  text-align: center;
+}
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+strong,
+small {
+  font-size: 0.84rem;
+  color: var(--accent);
+}
+h1 {
+  font-size: clamp(30px, 7vw, 52px);
+  line-height: 1.06;
+  letter-spacing: -0.045em;
+  margin: 10px 0;
+}
+p {
+  margin: 12px auto;
+}
+#hint {
+  max-width: 430px;
+  color: #e6ecf3;
+}
+#status {
+  font-weight: 750;
+  color: var(--accent);
+}
+#art {
+  display: flex;
+  justify-content: center;
+  margin: 22px 0;
+}
+#art b,
+.hand button {
+  display: grid;
+  place-items: center;
+  background: #fff4dd;
+  color: #14252e;
+  border: 3px solid white;
+  box-shadow:
+    0 5px #c3aa88,
+    0 13px 22px #0005;
+  border-radius: 12px;
+  font: 900 62px Georgia;
+  width: 88px;
+  height: 108px;
+  transform: rotate(-12deg);
+}
+#art b + b {
+  transform: rotate(12deg) translateY(4px);
+  color: #d34b49;
+  margin-left: -5px;
+}
+.playing #art,
+.playing #hint {
+  display: none;
+}
+.playing h1 {
+  font-size: clamp(21px, 4vw, 32px);
+}
+button,
+input,
+select {
+  max-width: 100%;
+  min-height: 46px;
+  border: 1px solid #ffffff40;
+  border-radius: 13px;
+  padding: 10px 16px;
+  background: #101925aa;
+  color: inherit;
+  font: inherit;
+}
+button {
+  cursor: pointer;
+  touch-action: manipulation;
+  font-weight: 700;
+  box-shadow: 0 3px #0005;
+}
+button:enabled:hover {
+  border-color: var(--accent);
+  filter: brightness(1.14);
+}
+button:enabled:active {
+  transform: translateY(2px);
+}
+button:disabled {
+  cursor: default;
+}
+:focus-visible {
+  outline: 3px solid white;
+  outline-offset: 3px;
+}
+#table {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+}
+#table > p,
+#table > label,
+#table > small,
+#table > h2 {
+  width: 100%;
+  margin: 4px 0;
+}
+.primary {
+  background: var(--accent);
+  color: #101925;
+  border-color: transparent;
+}
+#table > .primary {
+  width: min(100%, 420px);
+  margin-inline: 15%;
+}
+input {
+  width: min(100%, 310px);
+  text-align: center;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+section {
+  display: grid;
+  grid-template-columns: repeat(var(--columns), 1fr);
+  gap: 6px;
+  width: min(100%, 47svh, 370px);
+  padding: 9px;
+  border-radius: 19px;
+  background: #06112088;
+  box-shadow: inset 0 3px 6px #0006;
+}
+section button {
+  aspect-ratio: 1;
+  padding: 0;
+  min-height: 0;
+  font: 800 clamp(32px, 9vmin, 76px) / 1 system-ui;
+  background: var(--light);
+  color: var(--accent);
+}
+section button[data-mark="2"] {
+  color: var(--second);
+}
+[data-game="battleship"] section {
+  width: min(100%, 36svh, 300px);
+}
+[data-game="battleship"] section button {
+  font-size: clamp(19px, 4vmin, 35px);
+}
+.sea {
+  flex: 1 1 245px;
+  display: grid;
+  justify-items: center;
+}
+.hand,
+.answers,
+.scores {
+  width: 100%;
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 10px 0;
+}
+.hand button {
+  transform: none;
+  width: clamp(48px, 15vw, 82px);
+  height: auto;
+  aspect-ratio: 2/3;
+  font-size: 30px;
+  padding: 0;
+}
+.hand button:before {
+  content: "♦";
+  font-size: 20px;
+  color: #c63e32;
+}
+.hand button:disabled:not(.chosen) {
+  opacity: 0.55;
+}
+.chosen {
+  outline: 3px solid var(--accent);
+  outline-offset: 1px;
+}
+.answers {
+  max-width: 410px;
+  flex-direction: column;
+}
+.answers button {
+  text-align: left;
+  padding: 15px;
+}
+.scores span {
+  background: #0004;
+  padding: 7px 12px;
+  border-radius: 10px;
+}
+h2 {
+  font-size: clamp(21px, 5vw, 30px);
+  line-height: 1.2;
+}
+@media (max-height: 500px) {
+  #art,
+  .playing h1 {
+    display: none;
+  }
+  section {
+    width: 55svh;
+  }
+  #status {
+    margin: 4px;
+  }
+  header button {
+    min-height: 38px;
+    padding: 5px 12px;
+  }
+}
+.backs {
+  display: flex;
+  justify-content: center;
+  width: 100%;
+  margin: 16px 0 18px;
+}
+.backs i {
+  width: 50px;
+  height: 74px;
+  margin: 0 -5px;
+  border: 3px solid ivory;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  color: ivory;
+  font: 28px Georgia;
+  box-shadow: 0 5px 8px #0005;
+  background:
+    repeating-linear-gradient(45deg, #fff2 0 1px, transparent 1px 7px),
+    repeating-linear-gradient(-45deg, #ae393d 0 6px, #db6761 6px 7px);
+}
+.backs i:first-child {
+  transform: rotate(-8deg);
+}
+.backs i:last-child {
+  transform: rotate(8deg);
+}
+progress {
+  appearance: none;
+  width: min(100%, 400px);
+  height: 8px;
+  margin-top: 12px;
+  border: none;
+  background: #0004;
+  border-radius: 8px;
+  overflow: hidden;
+}
+progress::-webkit-progress-bar {
+  background: #0004;
+}
+progress::-webkit-progress-value {
+  background: var(--accent);
+}
+progress::-moz-progress-bar {
+  background: var(--accent);
+}
+section button {
+  background: linear-gradient(#ffffff0a, #0001), var(--light);
+  text-shadow: 0 3px 0 #0004;
+}
+[data-game="tic-tac-toe"] section button {
+  font-size: clamp(46px, 17vmin, 86px);
+}
+[data-game="tic-tac-toe"] section button[data-mark="2"] {
+  font-family: Arial, sans-serif;
+}
+[data-game="battleship"] section button[data-mark="2"] {
+  background: #783332;
+  color: #ffcc88;
+}
+@media (max-width: 527px) {
+  .sea p {
+    margin: 3px auto 6px;
+  }
+  [data-game="battleship"] .sea + .sea section {
+    width: min(24svh, 185px);
+    gap: 3px;
+    padding: 5px;
+  }
+  .sea + .sea button {
+    border-radius: 7px;
+    font-size: 17px;
+  }
+}
+@media (min-height: 740px) {
+  .playing h1 {
+    margin: clamp(18px, 5vh, 60px) auto 16px;
+  }
+  .playing #status {
+    margin-bottom: 22px;
+  }
+}

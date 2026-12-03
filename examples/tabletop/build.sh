@@ -9,6 +9,6 @@ for game in tic-tac-toe battleship cards quiz; do
   mkdir -p "$dest"
   cp "$target/wasm32-wasip2/release/$(echo "$game" | tr - _).wasm" "$dest/"
   mkdir -p "$game/client"
-  cp tabletop/index.html tabletop/play.js "$game/client/"
+  cp tabletop/index.html tabletop/play.js tabletop/table.css "$game/client/"
   node -e 'const {slug,title}=require("./"+process.argv[1]+"/game.json"); console.log("export const game="+JSON.stringify(slug)+", title="+JSON.stringify(title)+";")' "$game" > "$game/client/game.js"
 done
