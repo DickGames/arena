@@ -879,6 +879,26 @@ async fn apply_step(
     })
     .await?
 }
+// Schedule snapshots on simulation boundaries. Measuring from completion of
+// the previous projection adds an extra tick whenever the worker runs late.
+fn snapshot_tick(tick: i64, hz: u32, snapshots: u32) -> bool {
+    if tick <= 0 || hz == 0 || snapshots == 0 {
+        return false;
+    }
+    let slot = |t: i64| i128::from(t) * i128::from(snapshots) / i128::from(hz);
+    slot(tick) != slot(tick - 1)
+}
+
+#[test]
+fn snapshot_cadence_has_no_drift() {
+    for (hz, rate) in [(60, 20), (60, 17), (30, 60), (1, 1), (60, 0)] {
+        let count = (1..=i64::from(hz) * 60)
+            .filter(|&tick| snapshot_tick(tick, hz, rate))
+            .count();
+        assert_eq!(count, hz.min(rate) as usize * 60);
+    }
+}
+
 async fn run_worker(
     s: &Service,
     id: Uuid,
@@ -1003,7 +1023,7 @@ async fn run_worker(
     let mut timed = Instant::now();
     let clock_anchor = timed;
     let initial_clock_us = r.clock_us;
-    let mut last_view = None;
+    let mut first_view = true;
     let mut abandon_sent = false;
     let mut leaves_sent = 0u32;
     let (outcome, final_seats) = loop {
@@ -1174,16 +1194,14 @@ async fn run_worker(
             r.clock_us = initial_clock_us
                 .saturating_add(clock_anchor.elapsed().as_micros().min(i64::MAX as u128) as i64);
         }
-        let snapshot_due = last_view.is_none_or(|t: Instant| {
-            snap_hz > 0 && t.elapsed() >= Duration::from_secs_f64(1. / snap_hz as f64)
-        });
+        let snapshot_due = first_view || (ticked && snapshot_tick(r.tick, hz, snap_hz));
         let show = send_view
             || (checkpoints && changed)
             || (advance && (snapshot_due || !realtime || (snap_hz == 0 && changed)));
         let save = checkpoints
             && (changed
                 || (advance && last_checkpoint.elapsed() >= Duration::from_secs(2))
-                || last_view.is_none()
+                || first_view
                 || (send_view && saves.pending()));
         if !advance && !show && !save {
             continue;
@@ -1265,7 +1283,7 @@ async fn run_worker(
             );
         }
         if show {
-            last_view = Some(Instant::now());
+            first_view = false;
             send_view = false;
         }
     };
