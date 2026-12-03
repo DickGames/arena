@@ -5,6 +5,8 @@ use dg_match_sdk::{decode, encode, Game, RulesResult};
 #[derive(Serialize, Deserialize)]
 pub struct Session {
     rules: Rules,
+    #[serde(default)]
+    bot: Option<Rng>,
     online: Vec<bool>,
     started: bool,
     result: Option<Value>,
@@ -16,7 +18,15 @@ impl Game for Session {
             .as_u64()
             .filter(|n| (2..=MAX).contains(n))
             .ok_or("invalid seat count")? as usize;
+        let bot = match &config["botSeat"] {
+            Value::Null => None,
+            seat if seat == 1 && n == 2 => Some(Rng::new(
+                config["seed"].as_u64().unwrap_or(1) ^ 0xd1b54a32d192ed03,
+            )),
+            _ => return Err("expected bot in second seat".into()),
+        };
         Ok(Self {
+            bot,
             rules: Rules::new(n, Rng::new(config["seed"].as_u64().unwrap_or(1))),
             online: vec![false; n],
             started: false,
@@ -56,7 +66,9 @@ impl Game for Session {
                     }
                 }
                 Some("leave") => self.result = Some(json!({"reason":"left","seat":i})),
-                Some("input") if self.started && self.online[i] => {
+                Some("input")
+                    if self.started && self.online[i] && !(i == 1 && self.bot.is_some()) =>
+                {
                     let p = &e["payload"];
                     if p["round"].as_u64() != Some(self.rules.round() as u64) {
                         continue;
@@ -69,6 +81,20 @@ impl Game for Session {
                 _ => {}
             }
         }
+        if let Some(rng) = &mut self.bot {
+            // One reply can resolve a simultaneous round. Commit the next
+            // blind choice before revealing the new round to the human.
+            for _ in 0..2 {
+                if !self.started || self.result.is_some() || !self.online[1] {
+                    break;
+                }
+                let view = self.rules.project(1, now);
+                let Some(choice) = bot_choice(&view, rng) else {
+                    break;
+                };
+                self.result = self.rules.choose(1, choice, now);
+            }
+        }
         Ok(self.result.clone())
     }
     fn view(&self, seat: u32) -> RulesResult<Value> {
@@ -76,6 +102,7 @@ impl Game for Session {
             return Err("invalid seat".into());
         }
         let mut v = self.rules.project(seat as usize, self.now);
+        v["botSeat"] = json!(self.bot.as_ref().map(|_| 1));
         v["seat"] = json!(seat);
         v["round"] = json!(self.rules.round());
         v["online"] = json!(self.online);
@@ -158,5 +185,36 @@ fn spectator_never_receives_private_fields() {
         ] {
             assert!(public.get(key).is_none(), "private field {key}");
         }
+    }
+}
+
+#[test]
+fn bot_finishes_with_only_human_commands_across_restore() {
+    for seed in 0..12 {
+        let mut s = Session::start(json!({"players":2,"seed":seed,"botSeat":1})).unwrap();
+        s.advance(
+            1,
+            0,
+            &[
+                json!({"type":"presence","seat":1,"online":true}),
+                json!({"type":"presence","seat":0,"online":true}),
+            ],
+        )
+        .unwrap();
+        assert_eq!(s.view(0).unwrap()["botSeat"], 1);
+        for _ in 0..20 {
+            let before = s.rules.round();
+            for choice in 0..16 {
+                s.play(0, choice);
+                if s.result.is_some() || s.rules.round() != before {
+                    break;
+                }
+            }
+            if s.result.is_some() {
+                break;
+            }
+            assert_ne!(before, s.rules.round(), "stalled game");
+        }
+        assert!(s.result.is_some());
     }
 }

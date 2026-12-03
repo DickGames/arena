@@ -35,18 +35,9 @@ impl Rules {
         }
         self.board[c] = i as u8 + 1;
         self.moves += 1;
-        let won = [
-            [0, 1, 2],
-            [3, 4, 5],
-            [6, 7, 8],
-            [0, 3, 6],
-            [1, 4, 7],
-            [2, 5, 8],
-            [0, 4, 8],
-            [2, 4, 6],
-        ]
-        .iter()
-        .any(|line| line.iter().all(|&j| self.board[j] == self.board[c]));
+        let won = LINES
+            .iter()
+            .any(|line| line.iter().all(|&j| self.board[j] == self.board[c]));
         self.turn.next();
         if won {
             Some(json!({"winner":i,"board":self.board}))
@@ -79,4 +70,35 @@ fn draw() {
         r = s.play(i % 2, *c)
     }
     assert!(r.unwrap()["winner"].is_null())
+}
+
+const LINES: [[usize; 3]; 8] = [
+    [0, 1, 2],
+    [3, 4, 5],
+    [6, 7, 8],
+    [0, 3, 6],
+    [1, 4, 7],
+    [2, 5, 8],
+    [0, 4, 8],
+    [2, 4, 6],
+];
+
+fn bot_choice(v: &Value, _: &mut Rng) -> Option<usize> {
+    if v["turn"] != 1 {
+        return None;
+    }
+    let board = v["board"].as_array()?;
+    // Win first, then block, then prefer center and corners.
+    for mark in [2, 1] {
+        for line in LINES {
+            if line.iter().filter(|&&i| board[i] == mark).count() == 2 {
+                if let Some(i) = line.into_iter().find(|&i| board[i] == 0) {
+                    return Some(i);
+                }
+            }
+        }
+    }
+    [4, 0, 2, 6, 8, 1, 3, 5, 7]
+        .into_iter()
+        .find(|&i| board[i] == 0)
 }

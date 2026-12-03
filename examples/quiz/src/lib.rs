@@ -119,3 +119,22 @@ fn timeout_and_privacy() {
     }
     assert!(result.unwrap()["winners"].is_array())
 }
+
+fn bot_choice(v: &Value, rng: &mut Rng) -> Option<usize> {
+    if !v["picked"].is_null() {
+        return None;
+    }
+    let choices = v["choices"].as_array()?;
+    // A casual opponent recognizes some answers and guesses otherwise.
+    if rng.below(2) == 0 {
+        if let Some(i) = choices.iter().position(|x| {
+            matches!(
+                x.as_str(),
+                Some("Mercury" | "6" | "Pacific" | "12" | "Dolphin")
+            )
+        }) {
+            return Some(i);
+        }
+    }
+    Some(rng.below(choices.len() as u32) as usize)
+}

@@ -75,3 +75,14 @@ fn blind_choices() {
     }
     assert!(result.unwrap()["winner"].is_number())
 }
+
+fn bot_choice(v: &Value, rng: &mut Rng) -> Option<usize> {
+    if !v["picked"].is_null() {
+        return None;
+    }
+    let hand = v["hand"].as_array()?;
+    if hand.is_empty() {
+        return None;
+    }
+    Some(hand[rng.below(hand.len() as u32) as usize].as_u64()? as usize)
+}

@@ -74,3 +74,19 @@ fn private_fleet() {
         }
     }
 }
+
+fn bot_choice(v: &Value, rng: &mut Rng) -> Option<usize> {
+    if v["turn"] != 1 {
+        return None;
+    }
+    let cells: Vec<_> = v["target"]
+        .as_array()?
+        .iter()
+        .enumerate()
+        .filter_map(|(i, x)| (x == 0).then_some(i))
+        .collect();
+    if cells.is_empty() {
+        return None;
+    }
+    Some(cells[rng.below(cells.len() as u32) as usize])
+}

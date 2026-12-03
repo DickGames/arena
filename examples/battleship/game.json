@@ -6,7 +6,7 @@
     "clientDir": "client",
     "entry": "index.html",
     "gameProtocol": 1,
-    "rulesVersion": 1,
+    "rulesVersion": 2,
     "recovery": "checkpoint",
     "checkpointSchema": 1,
     "tickHz": 0,
