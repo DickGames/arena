@@ -1,9 +1,9 @@
 //! One Codec per ordered WebSocket connection. See docs/wire.md.
 mod schema;
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use prost::Message;
 use schema::Schema;
-use serde_json::{json, Value as V};
+use serde_json::{Value as V, json};
 pub const PROTOBUF: &str = "arena.protobuf.v1";
 pub const JSON: &str = "arena.json.v1";
 const KINDS: [&str; 11] = [
@@ -182,6 +182,8 @@ struct Frame {
     round: Option<Vec<u8>>,
     #[prost(bool, optional, tag = "24")]
     null_result: Option<bool>,
+    #[prost(uint64, optional, tag = "25")]
+    processed_ack: Option<u64>,
 }
 impl Frame {
     fn metadata(v: &V) -> Result<Self> {
@@ -208,6 +210,11 @@ impl Frame {
                 .transpose()?,
             tick: v
                 .get("tick")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?,
+            processed_ack: v
+                .get("processedAck")
                 .cloned()
                 .map(serde_json::from_value)
                 .transpose()?,
@@ -285,6 +292,9 @@ impl Frame {
         }
         if let Some(x) = &self.tick {
             v["tick"] = json!(x)
+        }
+        if let Some(x) = self.processed_ack {
+            v["processedAck"] = json!(x);
         }
         if let Some(x) = &self.ack {
             v["ack"] = json!(x)

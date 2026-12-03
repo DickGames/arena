@@ -78,14 +78,16 @@ export async function localBot({
         window.removeEventListener("pagehide", dispose);
       }
       function publish(now, dt, events) {
-        const result = rules.advance(now, dt, events);
+        const output = rules.advance(now, dt, events);
+        // Host recovery controls are nonterminal in local practice too.
+        const result = output?.$arena ? null : output;
         const view = rules.view(0);
         delete view.spectatorView;
         const key = JSON.stringify(view);
         if (key !== previous || events.length || result != null) {
           previous = key;
           options.onAck?.(ack);
-          options.onState?.(view, { type: "state", tick, ack, view });
+          options.onState?.(view, { type: "state", tick, processedAck: ack, view });
         }
         if (result != null) {
           dispose();

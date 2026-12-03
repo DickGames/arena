@@ -7,6 +7,7 @@
     "entry": "index.html",
     "gameProtocol": 1,
     "rulesVersion": 3,
+    "saving": { "strategy": "on-turn" },
     "recovery": "checkpoint",
     "checkpointSchema": 2,
     "tickHz": 0,

@@ -7,6 +7,7 @@ export function connectMatch({
   onReaction,
   onInputSent,
   onAck,
+  onSavedAck,
   onSignal,
   onState,
   onFinished,
@@ -27,7 +28,8 @@ export function connectMatch({
     socket,
     timer,
     attempt = 0,
-    committed = 0,
+    processed = 0,
+    replaying = false,
     next = 1;
   let codec;
   let legacyJson = encoding === "json";
@@ -111,19 +113,43 @@ export function connectMatch({
         return;
       }
       if (message.type !== "state" && message.type !== "ack") return;
-      if (Number.isSafeInteger(message.ack)) {
-        onAck?.(message.ack);
-        committed = Math.max(committed, message.ack);
-        next = Math.max(next, committed + 1);
-        for (const seq of pending.keys())
-          if (seq <= committed) pending.delete(seq);
-      }
+      const applied = message.processedAck ?? message.ack;
+      if (!Number.isSafeInteger(applied) || applied < 0) return;
+      const saved = message.ack;
+      if (saved !== undefined && (!Number.isSafeInteger(saved) || saved < 0 || saved > applied)) return;
+      // A new owner can restore an older image. Retain applied inputs until
+      // durable, but only resend the suffix missing from this owner.
+      processed = applied;
+      for (const seq of pending.keys())
+        if (seq <= (saved ?? applied)) pending.delete(seq);
       if (!synced) {
         synced = true;
         attempt = 0;
-        for (const [seq, payload] of pending)
-          send({ type: "input", seq, payload });
+        if (next > applied + 1 && !pending.has(applied + 1)) {
+          // Another client held this seat. Never send a noncontiguous suffix.
+          pending.clear();
+          next = applied + 1;
+          onStatus("Часть команд недоступна после восстановления");
+        }
+        next = Math.max(next, applied + 1);
+        let cursor = applied + 1;
+        const end = next;
+        // Pace long recovery tails below the server's 100 frames/s limit.
+        function replay() {
+          if (socket !== ws || disposed || ended || ws.readyState !== WebSocket.OPEN) return;
+          cursor = Math.max(cursor, processed + 1);
+          const stop = Math.min(end, cursor + 16, processed + 33);
+          while (cursor < stop) {
+            send({ type: "input", seq: cursor, payload: pending.get(cursor) });
+            cursor++;
+          }
+          replaying = cursor < end;
+          if (replaying) setTimeout(replay, 200);
+        }
+        replay();
       }
+      onAck?.(applied);
+      if (saved !== undefined) onSavedAck?.(saved);
       if (message.type === "state") {
         const view = message.view ?? message;
         onState?.(view, message);
@@ -227,7 +253,7 @@ export function connectMatch({
     },
     sendInput(payload) {
       if (context?.spectator) return false;
-      if (!synced || disposed || ended || pending.size >= 32) return false;
+      if (!synced || disposed || ended || replaying || next - processed > 32 || pending.size >= 512) return false;
       const seq = next;
       try {
         send({ type: "input", seq, payload });
@@ -354,6 +380,7 @@ const envelope = {
     schema: [22, "Schema"],
     round: [23, "bytes"],
     nullResult: [24, "bool"],
+    processedAck: [25, "uint64"],
   },
   Schema: { records: [1, "Record*"] },
   Record: { name: [1, "string"], fields: [2, "Field*"] },

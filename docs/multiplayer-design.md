@@ -44,3 +44,66 @@ The optional stats=1 overlay reports browser frame cadence, observed tick progre
 ## Regional routing (design only)
 
 Today there is one deployment. Keep matchmaking and invitations global. A future lobby can rank healthy compatible regions by the highest measured player RTT, then capacity. Select once when forming the match. Store region, owner and immutable release with the match. Return the selected wsUrl in the existing context. Rejoins, spectators and renewed tickets resolve the same assignment. A region must have the pinned rules before accepting a match. Drain existing games during maintenance. Never silently move live state or convert a ranked match into local practice. Local bots bypass region selection entirely.
+
+## Saving and recovery
+
+Set multiplayer.saving in game.json. The CLI includes it in the immutable release.
+The following example suits a fast unranked game.
+
+```json
+{
+  "recovery": "checkpoint",
+  "checkpointSchema": 1,
+  "saving": { "strategy": "periodic", "intervalMs": 1000 }
+}
+```
+
+| strategy | Capture and publication |
+| --- | --- |
+| none | No intermediate saves. Use recovery abort and omit checkpointSchema. An owner crash aborts the match. |
+| periodic | Capture during active play every intervalMs (50–60000), on suspension and on changes while idle. Views stream immediately. |
+| on-turn | Capture after each event batch, including commands, presence and timers. Publish after commit. Suitable when an input represents a turn. |
+| on-event | Stream views and capture when the rules explicitly mark a milestone. Use this for multi-command turns, rounds and custom boundaries. |
+| strict | Capture every simulation advance, including autonomous ticks. Publish only committed images. Budget for the extra writes and frames. |
+
+All recoverable strategies require recovery checkpoint and a positive
+checkpointSchema. Implement save and restore for the complete deterministic
+state, including random state, turn, timers and private information. Ranked
+matches require recovery and override the strategy to strict. Without saving,
+abort selects none. Older checkpoint releases default to periodic at 250 ms
+when both rates are at least 10 Hz and on-turn otherwise.
+
+### Marking a milestone
+
+In Rust return the following from advance at a round boundary.
+
+```rust
+return Ok(Some(dg_match_sdk::mechanics::checkpoint(true, None)));
+```
+
+The equivalent nonterminal rules response is
+`{"$arena":{"checkpoint":true,"realtime":true,"wakeAtMs":null}}`.
+Choose realtime and the next absolute timer just as for schedule. For a
+sleeping turn game use checkpoint(false, next_deadline). Only trusted rules
+can mark a save. A marker requests capture under any recoverable strategy.
+Local practice ignores persistence markers. Its browser loop uses the configured
+tick rate and does not implement server timer scheduling.
+
+All recoverable matches also capture initial state. Streaming policies flush
+on suspension. A safety image is requested after 256 new inputs from any seat
+since capture, even without a milestone. Terminal results always commit before
+publication, including none. Use the committed result for rewards.
+
+### Ownership, latency and failure
+
+Each match keeps one asynchronous write in flight and at most one newer full
+image. A newer image can supersede an unpublished one, even in strict mode.
+This is snapshot recovery, not an audit log. Each transaction checks the owner
+lease. Finalization drains earlier writes. Independent transactions isolate
+row locks and avoid coordinating all rooms for a synchronous dump.
+
+The [wire contract](wire.md) separates processedAck from durable ack. Streaming
+views can roll back after a crash. The configured interval is a target, not a
+maximum rollback bound. A stalled database can delay recovery, exhaust client
+replay space or cause loss of ownership. Never use a live frame as proof of an
+award. No SQL migration is required.

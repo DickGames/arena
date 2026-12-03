@@ -23,7 +23,7 @@ Joining indicates readiness. Save the latest code and member and poll while wait
 
 The browser prefers [Protobuf and negotiates JSON fallback](wire.md).
 
-Pin Arena by Git revision and import connectMatch from `@dickgames/arena-client/match`, or serve `/sdk/match-v1.js`. Pass the returned context, a refreshContext callback returning fresh context from poll (watch for observers), and onState, onFinished and onStatus handlers. Use sendInput for game commands. The client restores the seat and resends pending commands beyond the acknowledged sequence on reconnect. Dispose the connection when unloading the game.
+Pin Arena by Git revision and import connectMatch from `@dickgames/arena-client/match`, or serve `/sdk/match-v1.js`. Pass the returned context, a refreshContext callback returning fresh context from poll (watch for observers), and onState, onFinished and onStatus handlers. Use sendInput for game commands. The client restores the seat and resends retained commands beyond the current processedAck on reconnect. Dispose the connection when unloading the game.
 
 Enable DG_LOBBY_BOTS and DG_LOBBY_SPECTATORS separately by game ID. Rules implement bot decisions. Observers receive only the explicit spectatorView projection from seat zero and public events. Never put hidden information in this projection.
 
@@ -34,3 +34,5 @@ Use react and signal with onReaction and onSignal for transient communication. P
 Use the [Rust helpers](../sdk/rust/src/mechanics.rs) or [finite-state TypeScript compiler](../sdk/typescript/README.md). See the tabletop examples for private information and simultaneous choices.
 
 An event-driven release can set tickHz and snapshotHz to zero. Rust rules can return `Ok(Some(schedule(false, Some(deadline_ms))))` to suspend simulation until input, presence or a one-shot timer. The deadline uses absolute match milliseconds. Reissue the schedule after advancement and restore, keeping deadlines in checkpoints. Timer waits are bounded between 10 ms and 24 hours. Use schedule(false, None) to wait for events and schedule(true, None) to resume configured ticks. The reserved $arena control object leaves the match running. Ordinary outcomes finish it. Connection grace periods and lease maintenance still apply while simulation sleeps.
+
+Choose a [saving strategy](multiplayer-design.md#saving-and-recovery) before publishing a release.

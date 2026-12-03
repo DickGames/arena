@@ -295,7 +295,7 @@ mod tests {
                 .await?;
         assert_eq!(name, "primary");
         db.close().await;
-        sqlx::query(&format!("DROP DATABASE {dbname}"))
+        sqlx::query(&format!("DROP DATABASE {dbname} WITH (FORCE)"))
             .execute(&admin)
             .await?;
         Ok(())

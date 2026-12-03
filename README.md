@@ -41,3 +41,5 @@ Use Node 24. Create a game with `node cli/match.mjs new ./my-game`. The generate
 See the [multiplayer architecture](docs/multiplayer-design.md) for planned client adapters, reusable rules and host integration.
 
 [Four playable reference games](examples/tabletop/README.md) · [Godot and Unity Web bridge samples](examples/web-bridges/README.md)
+
+See [saving strategies and recovery](docs/multiplayer-design.md#saving-and-recovery) and [input acknowledgements](docs/wire.md#two-cumulative-input-cursors).

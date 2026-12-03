@@ -161,6 +161,7 @@ export async function pack(dir) {
     ...(m.minSeats === undefined ? {} : { minSeats: m.minSeats }),
     ...(m.maxSeats === undefined ? {} : { maxSeats: m.maxSeats }),
     recovery: m.recovery,
+    saving: m.saving,
     checkpointSchema: m.checkpointSchema ?? null,
     tickHz: m.tickHz,
     snapshotHz: m.snapshotHz,

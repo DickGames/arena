@@ -8,11 +8,36 @@ Use the [browser client](../sdk/browser/match-v1.js) for automatic negotiation o
 
 1. Send one Frame per binary message, or one JSON object per text message. Authenticate within five seconds using auth, ticket and protocol 2. The protocol number selects match semantics independently of encoding.
 2. For binary, the first server message is schema. It binds matchId, immutable release and typed field descriptors to this connection. Check the expected match and release before accepting state. A generated client can compare descriptors against its bundled definitions. Never infer a schema from game ID alone. Restart with JSON on incompatibility or close code 4406.
-3. Read state with tick, ack and the recipient's view. Subsequent binary messages can omit matchId. Restore it from schema. The first state carries the complete round baseline for games using Round. Replace this baseline whenever round appears. Merge its fields into each independent view. A reconnect sends the schema and baseline again.
-4. Send input with seq and payload. Start at ack + 1. On reconnect wait for the authoritative ack before replaying outstanding commands. A sequence_gap error includes expectedSeq. Signal and reaction have no sequence number and may specify teamOnly.
+3. Read state with tick, processedAck, optional ack and the recipient's view. Subsequent binary messages can omit matchId. Restore it from schema. The first state carries the complete round baseline for games using Round. Replace this baseline whenever round appears. Merge its fields into each independent view. A reconnect sends the schema and baseline again.
+4. Send input with seq and payload. Start at processedAck + 1. On reconnect wait for the first state and replay the retained suffix above its processedAck in order. A sequence_gap error includes expectedSeq. Signal and reaction have no sequence number and may specify teamOnly.
 5. Leave resigns. A disconnect permits recovery. Finished carries status and can include a player result. Observers receive public projections only. Binary clients see spectatorView as the observer's top-level projection. Arena removes this nested duplicate from player packets.
 
 Client frames are limited to 16 KiB. JSON uses lower camel case and lowercase kinds. This is the original JSON contract, independent of ProtoJSON. Lobby HTTP, launch context and the rules ABI are unchanged.
+
+## Two cumulative input cursors
+
+| JSON | Protobuf | Meaning |
+| --- | --- | --- |
+| processedAck | processed_ack, field 25 | Last contiguous input consumed by the current simulation, including rule-level no-ops |
+| ack | ack, field 8 | Last contiguous input covered by a committed recovery image or final result |
+
+An example live frame can contain processedAck 84 and ack 60. Show the view,
+release flow-control slots through 84 and keep commands 61 onward for replay.
+If a replacement owner starts at 60, replay from 61. If the same owner still
+has 84, replay only from 85. Re-read both cursors on every connection.
+A fresh page lacks the old in-memory replay history. A crash can therefore
+lose visible progress. Even successful replay can change simulation timing.
+
+Live abort-only matches omit ack and need no durable replay buffer. Local
+practice also has no persistent cursor. Spectators have no input stream.
+Older hosts that only supply ack use it for both cursors. Upgrade clients
+before switching hosts, particularly for abort-only games.
+
+Browser onAck reports processing. onSavedAck reports persistence when present.
+Both callbacks may repeat. A client may have 32 commands waiting for processing
+and retain up to 512 commands total. During a long replay or a database stall
+sendInput can return false. Retry actions or retain the latest continuous
+control. Neither acknowledgement is a network-only latency measurement.
 
 ## Author a game schema
 

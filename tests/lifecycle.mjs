@@ -174,8 +174,8 @@ async function release(host, id, version) {
     checkpointSchema: map ? 1 : null,
     component: 'rules.wasm',
     entry: 'play.html',
-    tickHz: map ? 0 : 60,
-    snapshotHz: map ? 0 : 20,
+    tickHz: map && id !== 'live-map' ? 0 : 60,
+    snapshotHz: map && id !== 'live-map' ? 0 : 20,
     defaultMap: map ? (version === 1 ? 'harbor' : 'garden') : null,
     maps,
     files,
@@ -286,7 +286,7 @@ async function withDatabaseLock(lock, exercise) {
   const pg = spawn('psql', ['-XqAtw', '-v', 'ON_ERROR_STOP=1'], {
     env: {
       ...process.env,
-      PGHOST: dsn.hostname.replace(/^\[|\]$/g, ''),
+      PGHOST: dsn.searchParams.get('host')?.startsWith('/') ? dsn.searchParams.get('host') : dsn.hostname.replace(/^\[|\]$/g, ''),
       PGPORT: dsn.port || '5432',
       PGUSER: decodeURIComponent(dsn.username),
       PGPASSWORD: decodeURIComponent(dsn.password),
@@ -344,8 +344,8 @@ async function pongDuringHousekeeping(host, releaseId) {
     await withDatabaseLock(lock, async (_query, blocked) => {
       await blocked(statement);
       left.send({ type: 'input', seq: ++seq, payload: { type: 'move', y: 120 } });
-      const fresh = await left.next((m) => m.type === 'state' && m.ack === seq, 2500);
-      await left.next((m) => m.type === 'state' && m.ack === seq && m.tick > fresh.tick && m.view.phase === 'live', 2500);
+      const fresh = await left.next((m) => m.type === 'state' && m.processedAck === seq, 2500);
+      await left.next((m) => m.type === 'state' && m.processedAck === seq && m.tick > fresh.tick && m.view.phase === 'live', 2500);
     });
   }
   left.send({ type: 'leave' });
@@ -578,7 +578,7 @@ try {
   await wait(() => delivered.has(id) && delivered.has(pongId), 18000);
   assert.ok(!platformDelivered.has(rankedID));
   acceptRanked = true;
-  await wait(() => platformDelivered.has(rankedID), 30000);
+  await wait(() => platformDelivered.has(rankedID) && delivered.has(rankedID), 30000);
   assert.deepEqual([...platformAttempts], [rankedID]);
   assert.deepEqual(platformDelivered.get(rankedID), delivered.get(rankedID));
   const stats = await (
@@ -597,6 +597,23 @@ try {
   const finalView = await final.state();
   assert.equal(finalView.view.moves, 1);
   assert.equal(finalView.ack, 1);
+  // Run the recoverable map at arcade cadence. A blocked checkpoint must
+  // neither stall live views nor advance the replay cursor prematurely.
+  const liveRelease = await release(third, 'live-map', 1);
+  const live = await isolatedPair(third, 'live-map', liveRelease);
+  const player = live.pair[0];
+  let tick;
+  await withDatabaseLock(matchLock(live.id), async (_, blocked) => {
+    player.send({ type: 'input', seq: 1, payload: { type: 'step', direction: 'north' } });
+    await blocked('update dg_match.match_sessions set tick=');
+    const frame = await player.state(m => m.view.moves === 1);
+    assert.equal(frame.ack, 0);
+    assert.equal(frame.processedAck, 1);
+    tick = frame.tick;
+  });
+  const durable = await player.state(m => m.ack === 1);
+  assert.ok(durable.tick >= tick);
+  assert.equal(durable.view.moves, 1);
   assert.deepEqual(await final.next((m) => m.type === 'finished'), terminal);
   console.log(
     'PASS progress during blocked database operations, expiry, durable checkpoint acknowledgements, pinned releases, private views, input sequence, two owners, crash abort/restore, seat replacement and durable result delivery',

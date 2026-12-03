@@ -3,7 +3,9 @@ set -eu
 cd "$(dirname "$0")/.."
 target="$PWD/tabletop/target"
 for game in tic-tac-toe battleship cards quiz; do
-  cargo test --target-dir "$target" --locked --manifest-path "$game/Cargo.toml"
+  if [ "${BUILD_ONLY:-0}" != 1 ]; then
+    cargo test --target-dir "$target" --locked --manifest-path "$game/Cargo.toml"
+  fi
   cargo build --locked --release --target wasm32-wasip2 --manifest-path "$game/Cargo.toml" --target-dir "$target"
   dest="$game/target/wasm32-wasip2/release"
   mkdir -p "$dest"
@@ -13,4 +15,4 @@ for game in tic-tac-toe battleship cards quiz; do
   cp tabletop/index.html tabletop/play.js tabletop/fleet.js tabletop/table.css "$game/client/"
   node -e 'const {slug,title}=require("./"+process.argv[1]+"/game.json"); console.log("export const game="+JSON.stringify(slug)+", title="+JSON.stringify(title)+";")' "$game" > "$game/client/game.js"
 done
-node tabletop/local-test.mjs
+if [ "${BUILD_ONLY:-0}" != 1 ]; then node tabletop/local-test.mjs; fi

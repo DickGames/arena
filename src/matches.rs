@@ -1,5 +1,6 @@
 //! A match UUID pins one published ruleset. PostgreSQL owns its lifecycle and the
 //! outbox. Only the worker holding the unexpired fencing token may commit results.
+use crate::artifacts::Saving;
 use crate::{artifacts::Registry, runtime::Instance};
 mod checkpoints;
 mod housekeeping;
@@ -276,6 +277,9 @@ async fn create(
     if map.is_some_and(|k| !m.maps.contains_key(k)) {
         return Err(Api(StatusCode::BAD_REQUEST, "unknown_map"));
     }
+    if c.ranked && m.recovery == "abort" {
+        return Err(Api(StatusCode::BAD_REQUEST, "ranked_requires_checkpoint"));
+    }
     if c.ranked {
         let Some((url, key)) = &s.0.ranked_sink else {
             return Err(Api(StatusCode::UNPROCESSABLE_ENTITY, "ranking_unavailable"));
@@ -488,6 +492,7 @@ enum Frame {
     State {
         tick: i64,
         ack: i64,
+        processed: i64,
         view: Value,
         lease: Option<Lease>,
     },
@@ -692,8 +697,12 @@ async fn connection(s: Service, id: Uuid, mut ws: WebSocket, schema: Option<Valu
     loop {
         tokio::select! {
             frame=outbound.recv()=>match frame{
-                Some(Frame::State{tick,ack,view,lease})=>{
-                    let message = state_message(id,tick,ack,view,legacy);
+                Some(Frame::State{tick,ack,processed,view,lease})=>{
+                    let mut message = state_message(id,tick,ack,view,legacy);
+                    if !legacy {
+                        message["processedAck"] = json!(processed);
+                        if row.recovery == "abort" && lease.is_some() { message.as_object_mut().unwrap().remove("ack"); }
+                    }
                     let delivered = if let Some(lease) = lease {
                         // An expired live frame can precede a durable final frame in this queue.
                         tokio::select! {
@@ -763,7 +772,7 @@ fn state_message(id: Uuid, tick: i64, ack: i64, mut view: Value, legacy: bool) -
     if legacy {
         view
     } else {
-        json!({"type":"state","matchId":id,"tick":tick,"ack":ack,"view":view})
+        json!({"type":"state","matchId":id,"tick":tick,"ack":ack,"processedAck":ack,"view":view})
     }
 }
 async fn maintenance(weak: Weak<Inner>) {
@@ -842,6 +851,7 @@ fn distribute(
     peers: &Peers,
     tick: i64,
     ack: &[i64],
+    processed: &[i64],
     views: Vec<(usize, Value)>,
     lease: Option<&Lease>,
 ) {
@@ -853,6 +863,7 @@ fn distribute(
                 let _ = tx.try_send(Frame::State {
                     tick,
                     ack: 0,
+                    processed: 0,
                     view: public.clone(),
                     lease: lease.cloned(),
                 });
@@ -862,6 +873,7 @@ fn distribute(
             let _ = peer.tx.try_send(Frame::State {
                 tick,
                 ack: ack[seat],
+                processed: processed[seat],
                 view,
                 lease: lease.cloned(),
             });
@@ -871,6 +883,8 @@ fn distribute(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Schedule {
+    #[serde(default)]
+    checkpoint: bool,
     realtime: bool,
     wake_at_ms: Option<u64>,
 }
@@ -893,6 +907,7 @@ async fn apply_step(
     view_seats: Vec<usize>,
     seats: usize,
     save: bool,
+    allow_marker: bool,
 ) -> Result<Step> {
     tokio::task::spawn_blocking(move || {
         ensure!(lease.is_valid(), "match ownership lost before guest step");
@@ -906,7 +921,7 @@ async fn apply_step(
         } else {
             None
         };
-        let (schedule, outcome) = match outcome {
+        let (schedule, outcome): (Option<Schedule>, _) = match outcome {
             Some(v) if v.get("$arena").is_some() => {
                 (Some(serde_json::from_value(v["$arena"].clone())?), None)
             }
@@ -921,7 +936,8 @@ async fn apply_step(
             .into_iter()
             .map(|seat| Ok((seat, instance.view(seat as u32)?)))
             .collect::<Result<_>>()?;
-        let checkpoint = if save && outcome.is_none() {
+        let marked = allow_marker && schedule.as_ref().is_some_and(|s| s.checkpoint);
+        let checkpoint = if (save || marked) && outcome.is_none() {
             Some(instance.save()?)
         } else {
             None
@@ -1003,6 +1019,7 @@ async fn run_worker(
             map,
             release.manifest.tick_hz,
             release.manifest.snapshot_hz,
+            release.manifest.saving,
         ))
     };
     let loaded = tokio::select! {
@@ -1010,7 +1027,7 @@ async fn run_worker(
         _ = housekeeping.until_lost() => anyhow::bail!("match ownership lost while loading"),
         loaded = prepare => loaded,
     };
-    let (compiled, map, hz, snap_hz) = match loaded {
+    let (compiled, map, hz, snap_hz, saving) = match loaded {
         Ok(ok) => ok,
         Err(e) => {
             let pool = s.0.pool.clone();
@@ -1076,6 +1093,21 @@ async fn run_worker(
     let mut grace_timer = tokio::time::interval(Duration::from_millis(400));
     grace_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_checkpoint = Instant::now();
+    let policy = if !checkpoints {
+        Saving::None
+    } else if r.ranked {
+        Saving::Strict
+    } else {
+        saving.unwrap_or(if hz >= 10 && snap_hz >= 10 {
+            Saving::Periodic { interval_ms: 250 }
+        } else {
+            Saving::OnTurn
+        })
+    };
+    let live = matches!(policy, Saving::Periodic { .. } | Saving::OnEvent);
+    let mut captured = r.acknowledged.clone();
+    let mut durable = r.acknowledged.clone();
+    let mut flush_on_pause = false;
     let mut saves = Checkpoints::default();
     let mut timed = Instant::now();
     let clock_anchor = timed;
@@ -1087,7 +1119,7 @@ async fn run_worker(
         let mut ticked = false;
         let mut check_grace = false;
         let mut commands = Vec::new();
-        if events.is_empty() && !send_view {
+        if events.is_empty() && !send_view && !flush_on_pause {
             tokio::select! {
                 cmd=rx.recv()=>if let Some(cmd)=cmd{commands.push(cmd)}else{return Ok(())},
                 _=async {if let Some(at)=wake {tokio::time::sleep_until(at).await}else{std::future::pending::<()>().await}}=>{
@@ -1101,7 +1133,12 @@ async fn run_worker(
                 committed=saves.committed(&writes)=>{
                     let saved = committed?;
                     housekeeping.ensure_owned()?;
-                    distribute(&watchers,&peers, saved.tick, &saved.acknowledged, saved.views, Some(&lease));
+                    if live {
+                        durable = saved.acknowledged;
+                        if !realtime || snap_hz < 10 { send_view = true; }
+                    } else {
+                        distribute(&watchers,&peers, saved.tick, &saved.acknowledged, &saved.acknowledged, saved.views, Some(&lease));
+                    }
                 }
             }
         }
@@ -1253,13 +1290,27 @@ async fn run_worker(
         }
         let snapshot_due = first_view || (ticked && snapshot_tick(r.tick, hz, snap_hz));
         let show = send_view
-            || (checkpoints && changed)
+            || (policy == Saving::Strict && advance)
+            || (changed && (snap_hz < 10 || !realtime || (checkpoints && !live)))
             || (advance && (snapshot_due || !realtime || (snap_hz == 0 && changed)));
+        // Bound replay history even for a game that never marks a milestone.
+        let backlog = pending_ack.iter().zip(&captured).any(|(a, b)| a - b >= 256);
         let save = checkpoints
-            && (changed
-                || (advance && last_checkpoint.elapsed() >= Duration::from_secs(2))
-                || first_view
-                || (send_view && saves.pending()));
+            && (first_view
+                || flush_on_pause
+                || backlog
+                || match policy {
+                    Saving::None => false,
+                    Saving::Periodic { interval_ms } => {
+                        (!realtime && changed)
+                            || (advance
+                                && last_checkpoint.elapsed() >= Duration::from_millis(interval_ms))
+                    }
+                    Saving::OnEvent => false,
+                    Saving::OnTurn => changed || (send_view && saves.pending()),
+                    Saving::Strict => advance || (send_view && saves.pending()),
+                });
+        flush_on_pause = false;
         if !advance && !show && !save {
             continue;
         }
@@ -1283,6 +1334,7 @@ async fn run_worker(
             wanted,
             n,
             save,
+            checkpoints,
         )
         .await;
         housekeeping.ensure_owned()?;
@@ -1294,6 +1346,10 @@ async fn run_worker(
             let active = schedule.realtime && hz > 0;
             if active && !realtime {
                 tick_timer.reset();
+            }
+            if live && realtime && !active && step.checkpoint.is_none() {
+                flush_on_pause = true;
+                send_view = true;
             }
             if realtime && !active && !show {
                 send_view = true;
@@ -1315,7 +1371,20 @@ async fn run_worker(
         if abandon_sent {
             break (Ok(None), Vec::new());
         }
+        let mut views = step.views;
+        if live && show {
+            distribute(
+                &watchers,
+                &peers,
+                r.tick,
+                &durable,
+                &r.acknowledged,
+                std::mem::take(&mut views),
+                Some(&lease),
+            );
+        }
         if let Some(bytes) = step.checkpoint {
+            captured.clone_from(&r.acknowledged);
             saves.submit(
                 &writes,
                 Checkpoint {
@@ -1323,19 +1392,20 @@ async fn run_worker(
                         tick: r.tick,
                         clock: r.clock_us,
                         acknowledged: r.acknowledged.clone(),
-                        views: step.views,
+                        views,
                     },
                     bytes,
                 },
             );
             last_checkpoint = Instant::now();
-        } else if show && !saves.pending() {
+        } else if !live && show && !saves.pending() {
             distribute(
                 &watchers,
                 &peers,
                 r.tick,
                 &r.acknowledged,
-                step.views,
+                &r.acknowledged,
+                views,
                 Some(&lease),
             );
         }
@@ -1367,6 +1437,7 @@ async fn run_worker(
         &watchers,
         &peers,
         r.tick,
+        &r.acknowledged,
         &r.acknowledged,
         final_seats,
         None,

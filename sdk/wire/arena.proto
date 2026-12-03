@@ -29,6 +29,7 @@ message Frame {
  Schema schema = 22;
  optional bytes round = 23; // game.Round, reused until replaced
  optional bool null_result = 24;
+ optional uint64 processed_ack = 25;
 }
 message Score { repeated uint32 values = 1; }
 message Schema { repeated Record records = 1; }

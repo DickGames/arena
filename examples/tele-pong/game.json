@@ -7,6 +7,7 @@
     "entry": "index.html",
     "gameProtocol": 1,
     "rulesVersion": 1,
+    "saving": { "strategy": "none" },
     "recovery": "abort",
     "tickHz": 60,
     "snapshotHz": 20,

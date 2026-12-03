@@ -41,6 +41,19 @@ pub struct Artifact {
     pub content_type: String,
     pub visibility: String,
 }
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "strategy", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Saving {
+    None,
+    Periodic {
+        #[serde(rename = "intervalMs")]
+        interval_ms: u64,
+    },
+    OnTurn,
+    OnEvent,
+    Strict,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Manifest {
@@ -55,6 +68,8 @@ pub struct Manifest {
     pub max_seats: u32,
     pub rules_version: u32,
     pub recovery: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saving: Option<Saving>,
     pub checkpoint_schema: Option<u32>,
     pub tick_hz: u32,
     pub snapshot_hz: u32,
@@ -126,6 +141,17 @@ impl Manifest {
             ),
             "invalid recovery policy"
         );
+        ensure!(
+            self.saving
+                .is_none_or(|policy| (policy == Saving::None) == (self.recovery == "abort")),
+            "saving.none requires abort, other strategies require checkpoint"
+        );
+        if let Some(Saving::Periodic { interval_ms }) = self.saving {
+            ensure!(
+                (50..=60000).contains(&interval_ms),
+                "intervalMs must be 50..60000"
+            );
+        }
         ensure!(
             !self.files.is_empty() && self.files.len() <= 512 && self.maps.len() <= 128,
             "invalid asset count"

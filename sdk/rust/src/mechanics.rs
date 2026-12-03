@@ -162,6 +162,11 @@ pub fn schedule(realtime: bool, wake_at_ms: Option<u64>) -> serde_json::Value {
     serde_json::json!({"$arena":{"realtime":realtime,"wakeAtMs":wake_at_ms}})
 }
 
+/// Request a recovery image after this advance, preserving the next schedule.
+pub fn checkpoint(realtime: bool, wake_at_ms: Option<u64>) -> serde_json::Value {
+    serde_json::json!({"$arena":{"realtime":realtime,"wakeAtMs":wake_at_ms,"checkpoint":true}})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
