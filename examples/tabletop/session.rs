@@ -18,7 +18,7 @@ impl Game for Session {
             .as_u64()
             .filter(|n| (2..=MAX).contains(n))
             .ok_or("invalid seat count")? as usize;
-        let bot = match &config["botSeat"] {
+        let bot = match &config["config"]["botSeat"] {
             Value::Null => None,
             seat if seat == 1 && n == 2 => Some(Rng::new(
                 config["seed"].as_u64().unwrap_or(1) ^ 0xd1b54a32d192ed03,
@@ -191,7 +191,8 @@ fn spectator_never_receives_private_fields() {
 #[test]
 fn bot_finishes_with_only_human_commands_across_restore() {
     for seed in 0..12 {
-        let mut s = Session::start(json!({"players":2,"seed":seed,"botSeat":1})).unwrap();
+        let mut s =
+            Session::start(json!({"players":2,"seed":seed,"config":{"botSeat":1}})).unwrap();
         s.advance(
             1,
             0,
