@@ -3,6 +3,7 @@
 use crate::{artifacts::Registry, runtime::Instance};
 mod checkpoints;
 mod housekeeping;
+mod lobby;
 mod metrics;
 mod persistence;
 use anyhow::{Result, ensure};
@@ -137,6 +138,7 @@ pub fn router(s: Service) -> Router {
         .route("/internal/matches/{id}", post(create))
         .route("/internal/matches/{id}/leave", post(leave))
         .route("/internal/stats", get(stats))
+        .route("/lobby", post(lobby::handle))
         .route("/ws/{id}", get(upgrade))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .with_state(s)
@@ -868,6 +870,13 @@ async fn run_worker(
             events.push(json!({"type":"presence","seat":seat,"online":false}));
         }
     }
+    let bot = r.config["botSeat"]
+        .as_u64()
+        .map(|i| i as usize)
+        .filter(|i| *i < n);
+    if let Some(seat) = bot {
+        events.push(json!({"type":"presence","seat":seat,"online":true}));
+    }
     let mut send_view = true;
     let mut pending_ack = r.acknowledged.clone();
     let mut tick_timer = tokio::time::interval(Duration::from_secs_f64(1. / (hz.max(1) as f64)));
@@ -914,7 +923,10 @@ async fn run_worker(
                     } else {
                         events.push(json!({"type":"presence","seat":seat,"online":true}));
                     }
-                    started |= peers.iter().all(Option::is_some);
+                    started |= peers
+                        .iter()
+                        .enumerate()
+                        .all(|(i, p)| Some(i) == bot || p.is_some());
                     send_view = true;
                 }
                 Command::Detach { seat, connection }
@@ -983,7 +995,7 @@ async fn run_worker(
                 && peers
                     .iter()
                     .enumerate()
-                    .any(|(i, p)| p.is_none() && absent[i].elapsed() > grace)
+                    .any(|(i, p)| Some(i) != bot && p.is_none() && absent[i].elapsed() > grace)
             {
                 abandon_sent = true;
                 events.push(json!({"type":"abandon"}));

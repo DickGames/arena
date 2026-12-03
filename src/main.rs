@@ -23,7 +23,7 @@ async fn main() -> Result<()> {
         db.clone(),
         registry.clone(),
         env::var("DG_TICKET_SECRET")?,
-        env::var("DG_CLUB_URL")?,
+        env::var("DG_CLUB_URL").unwrap_or_default(),
         admin,
     )
     .await?;

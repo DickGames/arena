@@ -28,9 +28,23 @@ async fn serve_lifecycle_fixture() {
     .unwrap();
     let router = Router::new()
         .route("/readyz", get(|| async { "ok" }))
+        .route(
+            "/sdk/match-v1.js",
+            get(|| async {
+                (
+                    [("content-type", "application/javascript")],
+                    include_str!("../sdk/browser/match-v1.js"),
+                )
+            }),
+        )
         .merge(matches::router(service))
         .merge(artifacts::router(registry));
-    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socket = tokio::net::TcpListener::bind(format!(
+        "127.0.0.1:{}",
+        env::var("DG_FIXTURE_PORT").unwrap_or_else(|_| "0".into())
+    ))
+    .await
+    .unwrap();
     std::fs::write(
         env::var("DG_PORT_FILE").unwrap(),
         socket.local_addr().unwrap().port().to_string(),

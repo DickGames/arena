@@ -197,7 +197,7 @@ impl MatchWrites {
                 )).bind(self.id).bind(self.owner).bind(message["status"].as_str()).bind(message)
                     .bind(views).bind(p.tick).bind(p.clock).bind(p.acknowledged.as_slice()).execute(&mut *tx).await?;
                 ensure!(row.rows_affected() == 1, "finish rejected by match fence");
-                sqlx::query("INSERT INTO dg_match.match_result_outbox(match_id,payload) VALUES($1,$2) ON CONFLICT DO NOTHING")
+                sqlx::query("INSERT INTO dg_match.match_result_outbox(match_id,payload) SELECT $1,$2 WHERE NOT EXISTS (SELECT 1 FROM dg_match.lobby_matches WHERE match_id=$1) ON CONFLICT DO NOTHING")
                     .bind(self.id).bind(message).execute(&mut *tx).await?;
                 if *ranked {
                     sqlx::query("INSERT INTO dg_match.platform_result_outbox(match_id,payload) VALUES($1,$2) ON CONFLICT DO NOTHING")
