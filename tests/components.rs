@@ -1,5 +1,5 @@
 use dg_match_service::runtime::{Compiled, Instance, Runtime};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     fs,
     path::PathBuf,
@@ -108,11 +108,10 @@ fn pong_matches_typescript_reference() {
     }
     assert_eq!(end.unwrap()["reason"], "score");
     assert!(snapshots.next().is_none());
-    assert!(
-        game.advance(100000, 0, &json!([{"type":"leave","seat":1}]))
-            .unwrap()
-            .is_none()
-    );
+    assert!(game
+        .advance(100000, 0, &json!([{"type":"leave","seat":1}]))
+        .unwrap()
+        .is_none());
 }
 #[test]
 fn pong_tracks_presence_timeout_and_isolation() {
@@ -228,4 +227,44 @@ fn one_instances_work_does_not_spend_another_instances_fuel() {
     );
     other.advance(0, 0, &joined()).unwrap();
     assert_eq!(other.view(0).unwrap()["phase"], "live");
+}
+
+#[test]
+fn typescript_rules_execute_in_real_arena() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("take.wasm");
+    assert!(Command::new("node")
+        .args(["sdk/typescript/build.mjs", "examples/take-away/rules.ts"])
+        .arg(&file)
+        .status()
+        .unwrap()
+        .success());
+    let compiled = Runtime::new()
+        .unwrap()
+        .compile(&fs::read(file).unwrap())
+        .unwrap();
+    let mut game = fresh(&compiled, None);
+    let schedule = game.advance(100, 0, &joined()).unwrap().unwrap();
+    assert_eq!(schedule["$arena"]["wakeAtMs"], 30100);
+    let input =
+        |seat: u32, action: &str| json!([{"type":"input","seat":seat,"payload":{"action":action}}]);
+    game.advance(120, 0, &input(1, "take2")).unwrap();
+    assert_eq!(game.view(1).unwrap()["remaining"], 9);
+    let checkpoint = game.save().unwrap();
+    let mut restored = compiled.instantiate().unwrap();
+    restored.restore(&checkpoint).unwrap();
+    restored
+        .advance(30100, 0, &json!([{"type":"timer"}]))
+        .unwrap();
+    assert_eq!(restored.view(0).unwrap()["turn"], 1);
+    for i in 0..4 {
+        restored
+            .advance(30200 + i, 0, &input(1 - (i % 2) as u32, "take2"))
+            .unwrap();
+    }
+    let result = restored
+        .advance(30300, 0, &input(1, "take1"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(result["winner"], 1);
 }

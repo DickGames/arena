@@ -2,6 +2,8 @@
 
 A Rust multiplayer host for WebAssembly game rules. Each match runs an isolated component. PostgreSQL stores coordination and recovery data. S3-compatible storage holds versioned game assets.
 
+Start with [standalone multiplayer](docs/standalone.md) and the [TypeScript rules example](sdk/typescript/README.md).
+
 ## Build and test
 
 Use stable Rust, Node 24 and PostgreSQL 17 for integration tests.

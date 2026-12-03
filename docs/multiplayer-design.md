@@ -1,6 +1,6 @@
 # Multiplayer architecture
 
-Design direction. The current implementation exposes the [rules ABI](../wit/rules.wit), a [Rust rules SDK](../sdk/rust/src/lib.rs) and a [browser client](../sdk/browser/match-v1.js). The existing Engine check covers replay and interpolation. The adapters, lobby and higher-level helpers below are planned.
+See [standalone admission, transport and scheduling](standalone.md), the [rules ABI](../wit/rules.wit) and [browser client](../sdk/browser/match-v1.js). Native engine adapters need independent conformance checks.
 
 ## Three independent contracts
 
@@ -10,7 +10,7 @@ Design direction. The current implementation exposes the [rules ABI](../wit/rule
 
 ## Client engines
 
-| Client | Planned integration |
+| Client | Integration direction |
 |---|---|
 | Dick Games Engine | First-party Rust adapter. Feed snapshots into simulation and interpolation. Map local input to commands. |
 | Canvas, Phaser, Three.js, other Web clients | Shared JS/TS match client with callbacks independent of rendering. |
