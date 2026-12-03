@@ -1,5 +1,5 @@
 /** Browser / WKWebView SDK for a pinned multiplayer release. */
-export function connectMatch({ context: initial, refreshContext, onState, onFinished, onStatus = () => {} }) {
+export function connectMatch({ context: initial, refreshContext, onContext, onState, onFinished, onStatus = () => {} }) {
   const query = new URLSearchParams(initial ? "" : location.search);
   const origin = query.get("host");
   const native =
@@ -121,6 +121,7 @@ export function connectMatch({ context: initial, refreshContext, onState, onFini
     )
       return;
     context = message;
+    onContext?.(context);
     open();
   }
   function receive(event) {
@@ -132,7 +133,7 @@ export function connectMatch({ context: initial, refreshContext, onState, onFini
   const handshake = initial ? null : setInterval(() => {
     if (!context) bridge("dg:ready");
   }, 1000);
-  queueMicrotask(initial ? open : () => bridge("dg:ready"));
+  queueMicrotask(initial ? () => { if (!disposed) { onContext?.(initial); open(); } } : () => bridge("dg:ready"));
   function dispose() {
     disposed = true;
     clearTimeout(timer);
