@@ -1,14 +1,14 @@
 /** Browser / WKWebView SDK for a pinned multiplayer release. */
-export function connectMatch({ onState, onFinished, onStatus = () => {} }) {
-  const query = new URLSearchParams(location.search);
+export function connectMatch({ context: initial, refreshContext, onState, onFinished, onStatus = () => {} }) {
+  const query = new URLSearchParams(initial ? "" : location.search);
   const origin = query.get("host");
   const native =
     query.get("native") === "1" &&
     parent === window &&
     window.webkit?.messageHandlers?.dickGames;
   const embedded =
-    parent !== window && origin && /^https?:$/.test(new URL(origin).protocol);
-  let context,
+    !initial && parent !== window && origin && /^https?:$/.test(new URL(origin).protocol);
+  let context = initial,
     socket,
     timer,
     attempt = 0,
@@ -32,19 +32,20 @@ export function connectMatch({ onState, onFinished, onStatus = () => {} }) {
     if (socket?.readyState === WebSocket.OPEN)
       socket.send(JSON.stringify(value));
   }
-  function finish(result) {
+  function finish(result, message) {
     if (ended) return;
     ended = true;
     pending.clear();
-    onFinished?.(result);
+    onFinished?.(result, message);
   }
   function open() {
     if (!context || disposed || ended || socket) return;
-    const url = new URL(
+    const url = context.wsUrl ? new URL(context.wsUrl) : new URL(
       "/ws/" + encodeURIComponent(context.matchId),
       location.href,
     );
-    url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+    if (url.protocol === "https:") url.protocol = "wss:";
+    if (url.protocol === "http:") url.protocol = "ws:";
     const ws = new WebSocket(url);
     socket = ws;
     synced = false;
@@ -59,7 +60,7 @@ export function connectMatch({ onState, onFinished, onStatus = () => {} }) {
       }
       if (socket !== ws || message.matchId !== context.matchId) return;
       if (message.type === "finished") {
-        finish(message.result ?? message);
+        finish(message.result ?? message, message);
         return;
       }
       if (message.type !== "state" && message.type !== "ack") return;
@@ -91,8 +92,23 @@ export function connectMatch({ onState, onFinished, onStatus = () => {} }) {
         return;
       }
       onStatus("Восстанавливаем соединение");
-      later(event.code === 4401 ? () => bridge("dg:ready") : open);
+      if (event.code !== 4401) later(open);
+      else if (refreshContext) later(renew);
+      else if (!initial) later(() => bridge("dg:ready"));
+      else onStatus("Match access expired");
     };
+  }
+  async function renew() {
+    if (disposed || ended) return;
+    try {
+      const next = await refreshContext();
+      if (next?.matchId !== context.matchId || next.role !== context.role || !next.ticket)
+        throw Error("Invalid refreshed seat");
+      context = next;
+      open();
+    } catch {
+      if (!disposed && !ended) later(renew);
+    }
   }
   function deliver(message) {
     if (
@@ -111,22 +127,23 @@ export function connectMatch({ onState, onFinished, onStatus = () => {} }) {
     if (embedded && event.source === parent && event.origin === origin)
       deliver(event.data);
   }
-  addEventListener("message", receive);
+  if (!initial) addEventListener("message", receive);
   if (native) window.DickGamesHost = { deliver };
-  const handshake = setInterval(() => {
+  const handshake = initial ? null : setInterval(() => {
     if (!context) bridge("dg:ready");
   }, 1000);
-  queueMicrotask(() => bridge("dg:ready"));
+  queueMicrotask(initial ? open : () => bridge("dg:ready"));
   function dispose() {
     disposed = true;
     clearTimeout(timer);
     clearInterval(handshake);
-    removeEventListener("message", receive);
+    if (!initial) removeEventListener("message", receive);
+    globalThis.removeEventListener?.("pagehide", dispose);
     if (native && window.DickGamesHost?.deliver === deliver)
       delete window.DickGamesHost;
     socket?.close();
   }
-  addEventListener("pagehide", dispose, { once: true });
+  globalThis.addEventListener?.("pagehide", dispose, { once: true });
   return {
     sendInput(payload) {
       if (!synced || disposed || ended || pending.size >= 32) return false;
@@ -135,6 +152,7 @@ export function connectMatch({ onState, onFinished, onStatus = () => {} }) {
       send({ type: "input", seq, payload });
       return true;
     },
+    leave() { if (!ended) send({ type: "leave" }); dispose(); },
     returnToClub() {
       if (!ended) send({ type: "leave" });
       bridge("dg:return");

@@ -1,5 +1,6 @@
 #![no_std]
 extern crate alloc;
+pub mod mechanics;
 pub use alloc::{string::String, vec::Vec};
 pub use dlmalloc::GlobalDlmalloc;
 pub use serde_json::{self, Value};
