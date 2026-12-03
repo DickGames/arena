@@ -702,7 +702,22 @@ async fn connection(s: Service, id: Uuid, mut ws: WebSocket) {
     }
     let _ = worker.send(Command::Detach { seat, connection }).await;
 }
-fn state_message(id: Uuid, tick: i64, ack: i64, view: Value, legacy: bool) -> Value {
+#[test]
+fn seat_frames_omit_the_separate_spectator_projection() {
+    for legacy in [false, true] {
+        let view = json!({"hand":[4],"spectatorView":{"score":[0,1]}});
+        let frame = state_message(Uuid::nil(), 3, 1, view, legacy);
+        let seat = if legacy { &frame } else { &frame["view"] };
+        assert_eq!(seat, &json!({"hand":[4]}));
+    }
+}
+
+fn state_message(id: Uuid, tick: i64, ack: i64, mut view: Value, legacy: bool) -> Value {
+    // The worker routes this projection separately. In Pong it duplicates
+    // the entire board on every snapshot for the first player.
+    if let Some(fields) = view.as_object_mut() {
+        fields.remove("spectatorView");
+    }
     if legacy {
         view
     } else {
