@@ -1,6 +1,6 @@
 {
   "slug": "tic-tac-toe",
-  "title": "Three in a row",
+  "title": "Крестики-нолики",
   "multiplayer": {
     "component": "target/wasm32-wasip2/release/tic_tac_toe.wasm",
     "clientDir": "client",

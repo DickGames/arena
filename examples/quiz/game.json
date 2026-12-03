@@ -1,6 +1,6 @@
 {
   "slug": "quiz",
-  "title": "Quick quiz",
+  "title": "Викторина",
   "multiplayer": {
     "component": "target/wasm32-wasip2/release/quiz.wasm",
     "clientDir": "client",

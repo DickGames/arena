@@ -10,20 +10,24 @@ dg_match_sdk::export_rules!(session::Session);
 const MAX: u64 = 8;
 const QUESTIONS: [(&str, [&str; 3], usize); 5] = [
     (
-        "Which planet has the shortest year?",
-        ["Mars", "Mercury", "Venus"],
+        "На какой планете самый короткий год?",
+        ["Марс", "Меркурий", "Венера"],
         1,
     ),
-    ("How many sides does a hexagon have?", ["6", "7", "8"], 0),
+    ("Сколько сторон у шестиугольника?", ["6", "7", "8"], 0),
     (
-        "Which ocean is largest?",
-        ["Indian", "Atlantic", "Pacific"],
+        "Какой океан самый большой?",
+        ["Индийский", "Атлантический", "Тихий"],
         2,
     ),
-    ("What is the square root of 144?", ["14", "12", "16"], 1),
     (
-        "Which animal is a mammal?",
-        ["Dolphin", "Shark", "Trout"],
+        "Чему равен квадратный корень из 144?",
+        ["14", "12", "16"],
+        1,
+    ),
+    (
+        "Кто из них млекопитающее?",
+        ["Дельфин", "Акула", "Форель"],
         0,
     ),
 ];
@@ -130,7 +134,7 @@ fn bot_choice(v: &Value, rng: &mut Rng) -> Option<usize> {
         if let Some(i) = choices.iter().position(|x| {
             matches!(
                 x.as_str(),
-                Some("Mercury" | "6" | "Pacific" | "12" | "Dolphin")
+                Some("Меркурий" | "6" | "Тихий" | "12" | "Дельфин")
             )
         }) {
             return Some(i);

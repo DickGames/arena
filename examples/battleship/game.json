@@ -1,6 +1,6 @@
 {
   "slug": "battleship",
-  "title": "Hidden fleet",
+  "title": "Морской бой",
   "multiplayer": {
     "component": "target/wasm32-wasip2/release/battleship.wasm",
     "clientDir": "client",

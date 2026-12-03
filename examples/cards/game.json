@@ -1,6 +1,6 @@
 {
   "slug": "cards",
-  "title": "High card",
+  "title": "Старшая карта",
   "multiplayer": {
     "component": "target/wasm32-wasip2/release/cards.wasm",
     "clientDir": "client",
