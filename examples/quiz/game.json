@@ -1,0 +1,17 @@
+{
+  "slug": "quiz",
+  "title": "Quick quiz",
+  "multiplayer": {
+    "component": "target/wasm32-wasip2/release/quiz.wasm",
+    "clientDir": "client",
+    "entry": "index.html",
+    "gameProtocol": 1,
+    "rulesVersion": 1,
+    "recovery": "checkpoint",
+    "checkpointSchema": 1,
+    "tickHz": 1,
+    "snapshotHz": 1,
+    "minSeats": 2,
+    "maxSeats": 8
+  }
+}

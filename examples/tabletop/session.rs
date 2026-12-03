@@ -1,0 +1,162 @@
+use super::*;
+use alloc::vec;
+use dg_match_sdk::{decode, encode, Game, RulesResult};
+
+#[derive(Serialize, Deserialize)]
+pub struct Session {
+    rules: Rules,
+    online: Vec<bool>,
+    started: bool,
+    result: Option<Value>,
+    now: u64,
+}
+impl Game for Session {
+    fn start(config: Value) -> RulesResult<Self> {
+        let n = config["players"]
+            .as_u64()
+            .filter(|n| (2..=MAX).contains(n))
+            .ok_or("invalid seat count")? as usize;
+        Ok(Self {
+            rules: Rules::new(n, Rng::new(config["seed"].as_u64().unwrap_or(1))),
+            online: vec![false; n],
+            started: false,
+            result: None,
+            now: 0,
+        })
+    }
+    fn advance(&mut self, now: u64, _dt: u32, events: &[Value]) -> RulesResult<Option<Value>> {
+        if self.result.is_some() {
+            return Ok(None);
+        }
+        self.now = now;
+        if self.started {
+            self.result = self.rules.expire(now);
+        }
+        for e in events {
+            if self.result.is_some() {
+                break;
+            }
+            if e["type"] == "abandon" {
+                self.result = Some(json!({"reason":"abandoned"}));
+                break;
+            }
+            let Some(i) = e["seat"]
+                .as_u64()
+                .filter(|&i| i < self.online.len() as u64)
+                .map(|i| i as usize)
+            else {
+                continue;
+            };
+            match e["type"].as_str() {
+                Some("presence") => {
+                    self.online[i] = e["online"].as_bool().unwrap_or(false);
+                    if !self.started && self.online.iter().all(|v| *v) {
+                        self.started = true;
+                        self.rules.begin(now)
+                    }
+                }
+                Some("leave") => self.result = Some(json!({"reason":"left","seat":i})),
+                Some("input") if self.started && self.online[i] => {
+                    let p = &e["payload"];
+                    if p["round"].as_u64() != Some(self.rules.round() as u64) {
+                        continue;
+                    }
+                    if let Some(choice) = p["choice"].as_u64().and_then(|v| usize::try_from(v).ok())
+                    {
+                        self.result = self.rules.choose(i, choice, now);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(self.result.clone())
+    }
+    fn view(&self, seat: u32) -> RulesResult<Value> {
+        if seat as usize >= self.online.len() {
+            return Err("invalid seat".into());
+        }
+        let mut v = self.rules.project(seat as usize, self.now);
+        v["seat"] = json!(seat);
+        v["round"] = json!(self.rules.round());
+        v["online"] = json!(self.online);
+        v["phase"] = json!(if self.result.is_some() {
+            "finished"
+        } else if self.started {
+            "live"
+        } else {
+            "waiting"
+        });
+        v["result"] = json!(self.result);
+        if seat == 0 {
+            // Explicit allowlist. New fields in a private projection stay private.
+            let mut public = json!({"spectator":true});
+            for key in [
+                "phase", "online", "round", "turn", "board", "home", "target", "score", "last",
+                "prompt", "choices", "seconds", "answer", "result",
+            ] {
+                if let Some(value) = v.get(key) {
+                    public[key] = value.clone()
+                }
+            }
+            v["spectatorView"] = public;
+        }
+        Ok(v)
+    }
+    fn save(&self) -> RulesResult<Vec<u8>> {
+        encode(self)
+    }
+    fn restore(bytes: &[u8]) -> RulesResult<Self> {
+        decode(bytes)
+    }
+}
+#[cfg(test)]
+pub fn live(n: usize) -> Session {
+    let mut s = Session::start(json!({"players":n,"seed":42})).unwrap();
+    for i in 0..n {
+        s.advance(1, 0, &[json!({"type":"presence","seat":i,"online":true})])
+            .unwrap();
+    }
+    s
+}
+#[cfg(test)]
+impl Session {
+    pub fn play(&mut self, i: usize, c: usize) -> Option<Value> {
+        let round = self.rules.round();
+        let r = self
+            .advance(
+                self.now,
+                0,
+                &[json!({"type":"input","seat":i,"payload":{"round":round,"choice":c}})],
+            )
+            .unwrap();
+        let saved = Self::restore(&self.save().unwrap()).unwrap();
+        for i in 0..self.online.len() {
+            assert_eq!(self.view(i as u32), saved.view(i as u32))
+        }
+        *self = saved;
+        r
+    }
+}
+
+#[test]
+fn spectator_never_receives_private_fields() {
+    let mut s = live(2);
+    for choice in 0..=10 {
+        s.play(0, choice);
+        let view = s.view(0).unwrap();
+        let public = &view["spectatorView"];
+        assert_eq!(public["spectator"], true);
+        for key in [
+            "seat",
+            "picked",
+            "hand",
+            "fleet",
+            "answers",
+            "order",
+            "ships",
+            "otherReady",
+        ] {
+            assert!(public.get(key).is_none(), "private field {key}");
+        }
+    }
+}

@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+target="$PWD/tabletop/target"
+for game in tic-tac-toe battleship cards quiz; do
+  cargo test --target-dir "$target" --locked --manifest-path "$game/Cargo.toml"
+  cargo build --locked --release --target wasm32-wasip2 --manifest-path "$game/Cargo.toml" --target-dir "$target"
+  dest="$game/target/wasm32-wasip2/release"
+  mkdir -p "$dest"
+  cp "$target/wasm32-wasip2/release/$(echo "$game" | tr - _).wasm" "$dest/"
+  mkdir -p "$game/client"
+  cp tabletop/index.html tabletop/play.js "$game/client/"
+  node -e 'const {slug,title}=require("./"+process.argv[1]+"/game.json"); console.log("export const game="+JSON.stringify(slug)+", title="+JSON.stringify(title)+";")' "$game" > "$game/client/game.js"
+done
