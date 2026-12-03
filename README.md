@@ -29,3 +29,7 @@ Run the host with DATABASE_URL, DG_ADMIN_TOKEN, DG_TICKET_SECRET, DG_CLUB_URL (a
 Run `scripts/check-engine.sh /path/to/engine` with a checkout of [Engine](https://github.com/DickGames/engine). The tutorial emits two real seat views across a move and checkpoint restore. Engine consumes replay schema v1 and checks interpolation. The test runs natively. Arena itself has no renderer dependency.
 
 MIT licensed. See [LICENSE](LICENSE).
+
+## CLI
+
+Use Node 24. Create a game with `node cli/match.mjs new ./my-game`. The generated project contains its own SDK and WIT files. Local previews require Docker Compose, AWS CLI, OpenSSL and Rust with wasm32-wasip2. Run `node cli/match.mjs dev ./my-game` to launch one.
