@@ -84,6 +84,7 @@ impl Schema {
                     ty: ty.into(),
                 });
             }
+            fields.sort_by_key(|f| f.number);
             records.push(Record {
                 name: name.clone(),
                 fields,
@@ -165,12 +166,12 @@ impl Schema {
                 "double" => out.extend(v.as_f64().context("double")?.to_le_bytes()),
                 _ => {
                     let r = self.record(t)?;
-                    for (k, x) in v.as_object().context("expected record")? {
-                        let f = r
-                            .fields
-                            .iter()
-                            .find(|f| f.name == *k)
-                            .with_context(|| format!("undeclared {t}.{k}"))?;
+                    let object = v.as_object().context("expected record")?;
+                    let mut written = 0;
+                    for f in &r.fields {
+                        let k = &f.name;
+                        let Some(x) = object.get(k) else { continue };
+                        written += 1;
                         put(
                             &mut out,
                             f.number,
@@ -178,6 +179,13 @@ impl Schema {
                             self.write(&f.ty, x, d + 1)
                                 .with_context(|| format!("{t}.{k}"))?,
                         )
+                    }
+                    if written != object.len() {
+                        let key = object
+                            .keys()
+                            .find(|k| !r.fields.iter().any(|f| f.name == **k))
+                            .context("undeclared field")?;
+                        bail!("undeclared {t}.{key}")
                     }
                 }
             }

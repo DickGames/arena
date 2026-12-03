@@ -518,6 +518,7 @@ async fn send(codec: &mut arena_wire::Codec, ws: &mut WebSocket, v: Value) -> bo
             Ok(b) => b,
             Err(error) => {
                 tracing::warn!(%error,"game wire encoding failed");
+                close(ws, 4406, "retry JSON").await;
                 return false;
             }
         };

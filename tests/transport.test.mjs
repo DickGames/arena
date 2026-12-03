@@ -95,33 +95,51 @@ test('signals carry audience and observers cannot submit commands', async () => 
   }
 });
 import { readFileSync } from 'node:fs';
-import {
-  encodeFrame,
-  decodeFrame,
-  PROTOBUF,
-  JSON_PROTOCOL,
-} from '../sdk/browser/match-v1.js';
-test('protoc fixture preserves integer limits, null and false', () => {
-  const bytes = Buffer.from(
+import { WireCodec, PROTOBUF, JSON_PROTOCOL } from '../sdk/browser/match-v1.js';
+test('typed protoc fixture preserves limits and reuses round state', () => {
+  const load = (name) =>
     readFileSync(
-      new URL('../sdk/wire/state.hex', import.meta.url),
+      new URL('../sdk/wire/' + name, import.meta.url),
       'utf8',
-    ).trim(),
-    'hex',
-  );
+    ).trim();
+  const bytes = Buffer.from(load('state.hex'), 'hex');
   const max = 2n ** 64n - 1n;
   const value = {
     type: 'state',
     matchId: 'm',
     tick: max,
     ack: 0,
-    view: [-(2n ** 63n), max, 1.25, null, false, { x: 'hi' }],
+    view: {
+      low: -(2n ** 63n),
+      high: max,
+      speed: 1.25,
+      cells: [null, 0, 300],
+      label: null,
+      ready: false,
+      scores: [0, 1],
+    },
   };
-  assert.deepEqual(decodeFrame(bytes), value);
-  assert.deepEqual(Buffer.from(encodeFrame(value)), bytes);
-  assert.throws(() => decodeFrame(bytes.subarray(0, -1)));
+  const tx = new WireCodec(),
+    rx = new WireCodec();
+  const hello = {
+    type: 'schema',
+    matchId: 'm',
+    release: 'r',
+    wireSchema: JSON.parse(load('fixture.json')),
+  };
+  assert.deepEqual(rx.decode(tx.encode(hello)), hello);
+  assert.deepEqual(rx.decode(bytes), value);
+  assert.deepEqual(Buffer.from(tx.encode(value)), bytes);
+  const motion = tx.encode(value);
+  assert.ok(motion.length < bytes.length);
+  assert.deepEqual(rx.decode(motion), value);
+  assert.throws(() => new WireCodec().decode(bytes));
+  assert.throws(() => rx.decode(bytes.subarray(0, -1)));
   assert.throws(() =>
-    encodeFrame({ type: 'input', payload: Number.MAX_SAFE_INTEGER + 1 }),
+    tx.encode({
+      type: 'input',
+      payload: { choice: Number.MAX_SAFE_INTEGER + 1 },
+    }),
   );
 });
 test('offers Protobuf first and retries a legacy endpoint without subprotocols', async () => {
@@ -153,4 +171,17 @@ test('offers Protobuf first and retries a legacy endpoint without subprotocols',
   sockets[1].onopen();
   assert.equal(JSON.parse(sockets[1].sent).type, 'auth');
   client.dispose();
+});
+import { gameProto } from '../cli/match.mjs';
+test('native schema generation preserves optional, nested and packed fields', () => {
+  const schema = JSON.parse(
+    readFileSync(new URL('../sdk/wire/fixture.json', import.meta.url), 'utf8'),
+  );
+  const source = gameProto(schema);
+  assert.match(source, /optional sint64 low = 1;/);
+  assert.match(source, /repeated ArenaNullable_uint32 values = 1;/);
+  assert.match(source, /optional ArenaList_uint32 scores = 2;/);
+  assert.throws(() =>
+    gameProto({ ...schema, View: { a: [1, 'bool'], b: [1, 'bool'] } }),
+  );
 });

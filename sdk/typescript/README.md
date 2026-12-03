@@ -15,3 +15,5 @@ Type checking is optional and requires TypeScript 5.7 or newer. Node strips type
 Export a default game via `defineGame`. Use pure callbacks and JSON data. The compiler explores all reachable moves and timeouts twice and checks repeatability. Keep each row under 8 KiB and the graph within 4096 states. For large boards, arbitrary input, random deals or continuous simulation use the [Rust SDK](../rust/src/lib.rs).
 
 Play starts when all seats are online. Send `{action:"take1"}` to select a named transition. Missing moves have no effect. Each transition resets the optional timeout. The runtime adds `ready` and `deadlineMs` to each view. Return null from result until the game ends. State indices in checkpoints belong to the exact compiled release.
+
+For typed transport, copy [the sample wire schema](../../examples/take-away/wire-schema.json) into multiplayer.wireSchema for the take-away release. Adapt it to your fields for other games.

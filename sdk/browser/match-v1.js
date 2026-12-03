@@ -132,6 +132,7 @@ export function connectMatch({
       socket = undefined;
       synced = false;
       if (disposed || ended) return;
+      if (event.code === 4406) legacyJson = true;
       if (!opened && !legacyJson) {
         legacyJson = true;
         later(open);
@@ -224,9 +225,14 @@ export function connectMatch({
     sendInput(payload) {
       if (context?.spectator) return false;
       if (!synced || disposed || ended || pending.size >= 32) return false;
-      const seq = next++;
+      const seq = next;
+      try {
+        send({ type: "input", seq, payload });
+      } catch {
+        return false;
+      }
+      next++;
       pending.set(seq, payload);
-      send({ type: "input", seq, payload });
       return true;
     },
     leave() {

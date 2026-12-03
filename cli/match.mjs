@@ -151,6 +151,7 @@ export async function pack(dir) {
       "application/json",
     );
   }
+  if (m.wireSchema) gameProto(m.wireSchema);
   const manifest = {
     gameId: slug,
     contract: "dickgames:match-rules@1.0.0",
@@ -359,12 +360,56 @@ async function dev(dir) {
         seat,
     );
 }
+// Wrapper records distinguish an absent field from an empty list or explicit null.
+export function gameProto(schema) {
+  if (!schema?.Input || !schema.View || !schema.Result)
+    throw Error("wireSchema requires Input, View and Result");
+  const wrappers = new Map();
+  const messages = [];
+  function name(value) {
+    if (!/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(value))
+      throw Error("Invalid protobuf identifier " + value);
+    return value;
+  }
+  function type(t) {
+    if (wrappers.has(t)) return wrappers.get(t);
+    const list = t.endsWith("[]");
+    if (!list && !t.endsWith("?")) {
+      if (!Object.hasOwn(schema,t) && !["uint32","uint64","sint32","sint64","float","double","bool","string"].includes(t))
+        throw Error("Unknown wire type " + t);
+      return name(t);
+    }
+    const inner = type(t.slice(0,list ? -2 : -1));
+    const wrapper = (list ? "ArenaList_" : "ArenaNullable_") + inner;
+    if (Object.hasOwn(schema,wrapper)) throw Error("Reserved wrapper " + wrapper);
+    wrappers.set(t,wrapper);
+    messages.push("message " + wrapper + " { " + (list ? "repeated " : "optional ") + inner + (list ? " values" : " value") + " = 1; }");
+    return wrapper;
+  }
+  for (const [record, fields] of Object.entries(schema)) {
+    const used = new Set();
+    const lines = Object.entries(fields).map(([key,[id,t]]) => {
+      if (!Number.isInteger(id)||id<1||id>536870911||(id>=19000&&id<=19999)||used.has(id))
+        throw Error("Invalid or duplicate field number in " + record);
+      used.add(id);
+      return "  optional " + type(t) + " " + name(key) + " = " + id + ";";
+    });
+    messages.push(["message "+name(record)+" {",...lines,"}"].join("\n"));
+  }
+  return ['syntax = "proto3";','package game;',...messages].join("\n\n")+"\n";
+}
+
 export async function match(args) {
   const [cmd, arg, release, ...extra] = args;
   if (!arg || extra.length)
     throw Error(
-      "node cli/match.mjs new|dev|test|publish <directory> / activate <game> <release> / rollback <game>",
+      "node cli/match.mjs new|dev|test|proto|publish <directory> / activate <game> <release> / rollback <game>",
     );
+  if (cmd === "proto" && !release) {
+    const config = JSON.parse(await readFile(join(resolve(arg),"game.json"),"utf8"));
+    process.stdout.write(gameProto(config.multiplayer.wireSchema));
+    return;
+  }
   if (cmd === "new" && !release) return create(resolve(arg));
   if (cmd === "dev" && !release) return dev(resolve(arg));
   if (cmd === "test" && !release) {

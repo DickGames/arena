@@ -1,0 +1,5 @@
+{
+ "Input":{"action":[1,"string"]},
+ "View":{"remaining":[1,"uint32"],"turn":[2,"uint32"],"seat":[3,"uint32"],"ready":[4,"bool"],"deadlineMs":[5,"uint64?"]},
+ "Result":{"winner":[1,"uint32"],"reason":[2,"string"]}
+}

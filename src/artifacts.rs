@@ -399,7 +399,18 @@ impl Registry {
                 ins.set_map(map.clone());
                 ins.init(&cfg)?;
                 let before = ins.view(0)?;
-                let _ = ins.view(count - 1)?;
+                let last = ins.view(count - 1)?;
+                if let Some(schema) = &m.wire_schema {
+                    let mut codec = arena_wire::Codec::default();
+                    codec.encode(&json!({"type":"schema","wireSchema":schema}))?;
+                    for view in [&before, &last]
+                        .into_iter()
+                        .chain(before.get("spectatorView"))
+                        .filter(|v| !v.is_null())
+                    {
+                        codec.encode(&json!({"type":"state","view":view}))?;
+                    }
+                }
                 if release.manifest.recovery == "checkpoint" {
                     let bytes = ins.save()?;
                     let mut fresh = comp.instantiate()?;

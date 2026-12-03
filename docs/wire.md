@@ -1,22 +1,36 @@
 # Match WebSocket transport
 
-Offer `arena.protobuf.v1` and `arena.json.v1` on the WebSocket upgrade. Arena prefers Protobuf even if JSON appears first. Without a selected subprotocol it accepts legacy JSON. Each connection has its own encoding, including spectators and reconnects. Forward the WebSocket subprotocol header through reverse proxies.
+Offer `arena.protobuf.v1` and `arena.json.v1`. Arena selects Protobuf when the immutable match release declares a wire schema. A release without one uses JSON. Connections without a subprotocol use JSON too. A room can mix encodings and spectator clients. Forward Sec-WebSocket-Protocol through reverse proxies.
 
-The [browser client](../sdk/browser/match-v1.js) negotiates automatically. If opening fails, it retries without subprotocol headers for older servers. Pass `encoding: "json"` to force legacy JSON. Native Rust clients can depend on the [arena-wire crate](../sdk/wire/Cargo.toml) by pinned Git revision. Other clients can generate bindings from [arena.proto](../sdk/wire/arena.proto).
+Use the [browser client](../sdk/browser/match-v1.js) for automatic negotiation or set `encoding: "json"`. For a custom transport, create one JS WireCodec or Rust [arena_wire::Codec](../sdk/wire/src/lib.rs) per socket and call encode and decode in delivery order. Generate native bindings from [arena.proto](../sdk/wire/arena.proto) and the game schema below. The discarded experimental generic binary format is unsupported. Upgrade binary clients together or select JSON during migration.
 
-## Frames
+## Connection sequence
 
-Send exactly one Frame per binary WebSocket message or one object per JSON text message. Ping, pong and close remain standard WebSocket controls. Lobby HTTP, launch context and game rules ABI remain unchanged.
+1. Send one Frame per binary message, or one JSON object per text message. Authenticate within five seconds using auth, ticket and protocol 2. The protocol number selects match semantics independently of encoding.
+2. For binary, the first server message is schema. It binds matchId, immutable release and typed field descriptors to this connection. Check the expected match and release before accepting state. A generated client can compare descriptors against its bundled definitions. Never infer a schema from game ID alone. Restart with JSON on incompatibility or close code 4406.
+3. Read state with tick, ack and the recipient's view. Subsequent binary messages can omit matchId. Restore it from schema. The first state carries the complete round baseline for games using Round. Replace this baseline whenever round appears. Merge its fields into each independent view. A reconnect sends the schema and baseline again.
+4. Send input with seq and payload. Start at ack + 1. On reconnect wait for the authoritative ack before replaying outstanding commands. A sequence_gap error includes expectedSeq. Signal and reaction have no sequence number and may specify teamOnly.
+5. Leave resigns. A disconnect permits recovery. Finished carries status and can include a player result. Observers receive public projections only. Binary clients see spectatorView as the observer's top-level projection. Arena removes this nested duplicate from player packets.
 
-1. Send auth with ticket and protocol 2 within five seconds. The protocol number selects match semantics independently of encoding. Binary requires protocol 2.
-2. Read state with matchId, tick, ack and the recipient's view. Start input sequence numbers at ack + 1. On reconnect, wait for the authoritative ack and replay outstanding commands in order. A sequence_gap error includes expectedSeq.
-3. Send input with seq and game-defined payload. Reaction and signal carry emoji or signal and optional teamOnly. Arena supplies sender seat. These transient messages have no sequence number.
-4. Send leave to resign. A disconnect alone allows recovery. Finished carries matchId and status. Player results can also include gameId, release, reason, result and score. Observers receive only public data.
+Client frames are limited to 16 KiB. JSON uses lower camel case and lowercase kinds. This is the original JSON contract, independent of ProtoJSON. Lobby HTTP, launch context and the rules ABI are unchanged.
 
-Client frames are limited to 16 KiB. Use the schema's optional fields to distinguish an omitted value from zero or false. JSON uses lower camel case and lowercase message kinds. The WebSocket JSON format predates Protobuf and does not use ProtoJSON.
+## Author a game schema
 
-## Game values
+Set multiplayer.wireSchema in game.json. The CLI copies it into the hashed release manifest. Changing the schema produces a separate release. Existing matches keep their original mappings. For example, a two-player counter can use
 
-Value encodes null, booleans, strings, finite doubles, signed negative integers, unsigned nonnegative integers, lists and string-keyed objects. Emit true for null_value. Nested values are limited to depth 24. Preserve signed 64-bit minima and unsigned 64-bit maxima. Browser decodeFrame returns bigint outside the safe Number integer range. Supply bigint for those integers when calling encodeFrame. Sequence numbers stay within the JavaScript safe range. For cross-format games, use strings for large identifiers since ordinary JSON clients can round large integers.
+```json
+{
+  "Input": {"amount": [1, "sint32"]},
+  "View": {"count": [1, "uint32"]},
+  "Round": {"score": [1, "uint32[]"]},
+  "Result": {"winner": [1, "uint32?"]}
+}
+```
 
-The [protoc fixture](../sdk/wire/state.hex) exercises integer boundaries and nested values in Rust and JavaScript. The PostgreSQL lifecycle test runs a binary seat, a JSON seat and a binary spectator together through reactions, a timed turn and completion.
+Generate the exact game messages with `node cli/match.mjs proto examples/tele-pong > game.proto`. Compile both files with your language's Protobuf tooling. The Frame fields payload, view, round and result contain serialized game.Input, game.View, game.Round and game.Result respectively. Round is optional and its field names must be disjoint from View. The wire contains numeric tags and typed values. Field names travel once in the schema handshake. Keep numbers stable and avoid reusing removed numbers.
+
+Each field declaration contains a positive Protobuf number and a type. Use uint32, uint64, sint32, sint64, float, double, bool, string or a named record. Use finite numbers. Arrays append [] and nullable values append ?. A list wrapper holds repeated values at field 1 with packed numeric elements. A nullable wrapper holds an optional value at field 1. An empty nullable wrapper means explicit null. Omitted fields stay absent. These wrappers preserve empty collections, nested arrays and nullable elements. The envelope represents a null terminal result with null_result.
+
+Include every possible input, result and projected field, including public spectator variants. Undeclared fields fail encoding. Publication checks schema structure and initial projections. Exercise later phases in game tests. Schema limits are 32 KiB, 64 messages and 24 nested value levels. No uploaded code runs in the transport.
+
+JS returns bigint outside the safe Number integer range. Supply bigint for large integer inputs. Use strings for large IDs shared with ordinary JSON clients. The [protoc fixture](../sdk/wire/state.hex) covers integer boundaries, explicit null, false, packed scores and a round baseline in Rust and JS. The PostgreSQL test combines binary and JSON players with a binary observer.

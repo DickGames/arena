@@ -1,4 +1,4 @@
-import {encodeFrame,decodeFrame,PROTOBUF,JSON_PROTOCOL} from '../sdk/browser/match-v1.js';
+import {WireCodec,PROTOBUF,JSON_PROTOCOL} from '../sdk/browser/match-v1.js';
 import assert from 'node:assert/strict';
 import { randomUUID, randomBytes, createHash, createHmac } from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -168,6 +168,7 @@ async function release(host, id, version) {
     gameId: id,
     contract: 'dickgames:match-rules@1.0.0',
     gameProtocol: 1,
+    wireSchema: version===1 ? JSON.parse(await readFile(root+"/game.json","utf8")).multiplayer.wireSchema : undefined,
     rulesVersion: version,
     recovery: map ? 'checkpoint' : 'abort',
     checkpointSchema: map ? 1 : null,
@@ -208,10 +209,11 @@ async function connect(host, id, t, protocol = 2, formats = []) {
   const closed = new Promise((resolve) =>
     ws.addEventListener('close', (e) => resolve(e.code)),
   );
+  const codec=new WireCodec();
   ws.binaryType = 'arraybuffer';
-  ws.addEventListener('message', (e) => messages.push(ws.protocol===PROTOBUF ? decodeFrame(e.data) : JSON.parse(e.data)));
+  ws.addEventListener('message', (e) => messages.push(ws.protocol===PROTOBUF ? codec.decode(e.data) : JSON.parse(e.data)));
   await once(ws, 'open');
-  const send = (m) => ws.send(ws.protocol===PROTOBUF ? encodeFrame(m) : JSON.stringify(m));
+  const send = (m) => ws.send(ws.protocol===PROTOBUF ? codec.encode(m) : JSON.stringify(m));
   send({ type: 'auth', ticket: t, protocol });
   async function next(test, ms) {
     return wait(() => {
@@ -257,6 +259,7 @@ async function lobbyLifecycle(host) {
   assert.equal(a.context.role,0);assert.equal(b.context.role,1);
   const left=await connect(host,id,a.context.ticket,2,[JSON_PROTOCOL,PROTOBUF]);
   assert.equal(left.ws.protocol,PROTOBUF);
+  assert.equal((await left.next(m=>m.type==="schema")).release,a.context.release);
   const right=await connect(host,id,b.context.ticket,2,[JSON_PROTOCOL]);
   assert.equal(right.ws.protocol,JSON_PROTOCOL);
   await left.state(m=>m.view.online.every(Boolean));
@@ -452,7 +455,8 @@ try {
   const garden = await api(first, freshRoute, defaultMap);
   assert.equal(garden.release, newer);
   assert.equal(garden.mapId, 'garden');
-  const gardener = await connect(first, nextID, ticket(nextID, 'tutorial-map', newer, 0));
+  const gardener = await connect(first, nextID, ticket(nextID, 'tutorial-map', newer, 0),2,[PROTOBUF,JSON_PROTOCOL]);
+  assert.equal(gardener.ws.protocol,JSON_PROTOCOL);
   assert.equal((await gardener.state()).view.map.title, 'Сад фонарей');
   await api(first, '/internal/games/tutorial-map/rollback', {});
   const rolledBack = await api(first, '/internal/matches/' + randomUUID(), defaultMap);
