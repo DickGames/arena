@@ -17,7 +17,7 @@ const errors = [];
 let child, socket;
 async function page(index) {
   const p = await browser.newPage({ viewport: { width: 390, height: 844 } });
-  p.setDefaultTimeout(10000);
+  p.setDefaultTimeout(30000);
   p.on("pageerror", (e) => errors.push(e.message));
   await p.goto(
     origin +
@@ -81,7 +81,15 @@ try {
     socket.send(frame),
   );
   const observer = await watch(0, room.code);
-  for (const i of [3, 4]) await p.locator("section button").nth(i).click();
+  // Wait for the authoritative opening mark before each response. A second
+  // click in the same rendered round is stale on a higher-latency connection.
+  for (const i of [0, 1]) {
+    await p.locator("section button").nth(i).filter({ hasText: "×" }).waitFor();
+    await p
+      .locator("section button")
+      .nth(i + 3)
+      .click();
+  }
   await p.getByText("Winner · Player 1").waitFor();
   assert.equal(await done, 0);
   socket.close();
@@ -107,14 +115,41 @@ try {
       ),
     );
     const viewer = await watch(i, code);
-    for (let n = 0; n < 90; n++) {
-      if (await pages[0].getByText("New table").count()) break;
-      for (const q of pages) {
-        const b = q.locator("#table button:enabled").first();
-        if ((await b.count()) && !(await q.getByText("New table").count()))
-          await b.click();
-      }
-      await new Promise((r) => setTimeout(r, 130));
+    // Never reuse a previous round's enabled button. Wait for the next
+    // authoritative render or the terminal menu on each participating seat.
+    for (let step = 0; step < (i === 1 ? 32 : 5); step++) {
+      const actors = i === 1 ? [pages[step % 2]] : pages;
+      const finished = await Promise.all(
+        actors.map(async (q) => {
+          await q.waitForFunction(
+            ({ fleet, step }) => {
+              if (
+                [...document.querySelectorAll("#table button")].some(
+                  (b) => b.textContent === "New table",
+                )
+              )
+                return true;
+              if (!document.querySelector("#table button:enabled"))
+                return false;
+              if (!fleet)
+                return document
+                  .querySelector("#status")
+                  .textContent.includes("Round " + (step + 1) + " of 5");
+              return (
+                [...document.querySelectorAll("section button")].filter((b) =>
+                  ["≈", "🔴"].includes(b.textContent),
+                ).length === step
+              );
+            },
+            { fleet: i === 1, step },
+            { timeout: 30000 },
+          );
+          if (await q.getByText("New table").count()) return true;
+          await q.locator("#table button:enabled").first().click();
+          return false;
+        }),
+      );
+      if (finished.some(Boolean)) break;
     }
     for (const q of pages) {
       await q.getByText("New table").waitFor();
