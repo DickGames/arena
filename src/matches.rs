@@ -505,17 +505,21 @@ async fn close(ws: &mut WebSocket, code: u16, reason: &'static str) {
 fn binary(ws: &WebSocket) -> bool {
     ws.protocol().is_some_and(|p| p == arena_wire::PROTOBUF)
 }
-fn packet(ws: &WebSocket, frame: Message) -> Option<Value> {
+fn packet(codec: &mut arena_wire::Codec, ws: &WebSocket, frame: Message) -> Option<Value> {
     match (binary(ws), frame) {
-        (true, Message::Binary(b)) => arena_wire::decode(&b).ok(),
+        (true, Message::Binary(b)) => codec.decode_client(&b).ok(),
         (false, Message::Text(s)) => serde_json::from_str(&s).ok(),
         _ => None,
     }
 }
-async fn send(ws: &mut WebSocket, v: Value) -> bool {
+async fn send(codec: &mut arena_wire::Codec, ws: &mut WebSocket, v: Value) -> bool {
     let frame = if binary(ws) {
-        let Ok(bytes) = arena_wire::encode(&v) else {
-            return false;
+        let bytes = match codec.encode(&v) {
+            Ok(b) => b,
+            Err(error) => {
+                tracing::warn!(%error,"game wire encoding failed");
+                return false;
+            }
         };
         Message::Binary(bytes.into())
     } else {
@@ -527,14 +531,34 @@ async fn send(ws: &mut WebSocket, v: Value) -> bool {
     )
 }
 async fn upgrade(State(s): State<Service>, Path(id): Path<Uuid>, ws: WebSocketUpgrade) -> Response {
-    ws.protocols([arena_wire::PROTOBUF, arena_wire::JSON])
+    let offered = |name: &str| ws.requested_protocols().any(|p| p == name);
+    let schema = if offered(arena_wire::SCHEMA) && offered(arena_wire::PROTOBUF) {
+        if let Ok(Some(row)) = s.row(id).await {
+            s.0.registry
+                .release(&row.release_id)
+                .await
+                .ok()
+                .and_then(|r| r.manifest.wire_schema)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let formats = if schema.is_some() {
+        vec![arena_wire::PROTOBUF, arena_wire::JSON]
+    } else {
+        vec![arena_wire::JSON]
+    };
+    ws.protocols(formats)
         .max_message_size(16 * 1024)
         .max_frame_size(16 * 1024)
-        .on_upgrade(move |ws| connection(s, id, ws))
+        .on_upgrade(move |ws| connection(s, id, ws, schema))
 }
-async fn connection(s: Service, id: Uuid, mut ws: WebSocket) {
+async fn connection(s: Service, id: Uuid, mut ws: WebSocket, schema: Option<Value>) {
+    let mut codec = arena_wire::Codec::default();
     let auth = match tokio::time::timeout(Duration::from_secs(5), ws.recv()).await {
-        Ok(Some(Ok(frame))) => packet(&ws, frame),
+        Ok(Some(Ok(frame))) => packet(&mut codec, &ws, frame),
         _ => None,
     };
     let Some((claims, p)) = auth.as_ref().and_then(|a| {
@@ -569,6 +593,16 @@ async fn connection(s: Service, id: Uuid, mut ws: WebSocket) {
         close(&mut ws, 4403, "ticket scope mismatch").await;
         return;
     }
+    if binary(&ws)
+        && !send(
+            &mut codec,
+            &mut ws,
+            json!({"type":"schema","matchId":id,"release":row.release_id,"wireSchema":schema}),
+        )
+        .await
+    {
+        return;
+    }
     let _connection = s.0.metrics.socket();
     if claims.role == u32::MAX {
         if row.terminal.is_some() {
@@ -578,9 +612,15 @@ async fn connection(s: Service, id: Uuid, mut ws: WebSocket) {
                 .and_then(|v| v.get(0))
                 .and_then(|v| v.get("spectatorView"))
             {
-                send(&mut ws, state_message(id, row.tick, 0, view.clone(), false)).await;
+                send(
+                    &mut codec,
+                    &mut ws,
+                    state_message(id, row.tick, 0, view.clone(), false),
+                )
+                .await;
             }
             send(
+                &mut codec,
                 &mut ws,
                 json!({"type":"finished","matchId":id,"status":row.phase}),
             )
@@ -604,7 +644,7 @@ async fn connection(s: Service, id: Uuid, mut ws: WebSocket) {
                         Some(Frame::Close(code,reason))=>{close(&mut ws,code,reason).await;break},
                         _=>break,
                     };
-                    if !send(&mut ws,packet).await{break}
+                    if !send(&mut codec,&mut ws,packet).await{break}
                 }
             }
         }
@@ -616,12 +656,13 @@ async fn connection(s: Service, id: Uuid, mut ws: WebSocket) {
         let view = row.final_views.as_ref().and_then(|v| v.get(seat));
         if let Some(v) = view {
             send(
+                &mut codec,
                 &mut ws,
                 state_message(id, row.tick, row.acknowledged[seat], v.clone(), legacy),
             )
             .await;
         }
-        send(&mut ws, terminal.clone()).await;
+        send(&mut codec, &mut ws, terminal.clone()).await;
         close(&mut ws, 1000, "match ended").await;
         return;
     }
@@ -657,12 +698,12 @@ async fn connection(s: Service, id: Uuid, mut ws: WebSocket) {
                         tokio::select! {
                             biased;
                             _ = lease.until_lost() => true,
-                            sent = send(&mut ws,message) => sent,
+                            sent = send(&mut codec,&mut ws,message) => sent,
                         }
-                    } else { send(&mut ws,message).await };
+                    } else { send(&mut codec,&mut ws,message).await };
                     if !delivered { break }
                 },
-                Some(Frame::Json(v))=>if !send(&mut ws,v).await{break},
+                Some(Frame::Json(v))=>if !send(&mut codec,&mut ws,v).await{break},
                 Some(Frame::Close(code,reason))=>{close(&mut ws,code,reason).await;break},
                 None=>{close(&mut ws,1013,"reconnect to match owner").await;break},
             },
@@ -676,7 +717,7 @@ async fn connection(s: Service, id: Uuid, mut ws: WebSocket) {
                 if matches!(frame,Message::Close(_)){break;} if matches!(frame,Message::Ping(_)|Message::Pong(_)){continue}
                 allowance=(allowance+rate_at.elapsed().as_secs_f32()*100.).min(100.);rate_at=Instant::now();
                 if allowance<1.{close(&mut ws,4429,"rate limited").await;break};allowance-=1.;
-                let Some(m)=packet(&ws,frame) else {close(&mut ws,4400,"invalid message").await;break};
+                let Some(m)=packet(&mut codec,&ws,frame) else {close(&mut ws,4400,"invalid message").await;break};
                 let cmd=match m["type"].as_str(){
                     Some("input") if m.get("payload").is_some() && m["seq"].as_i64().is_some_and(|n|(1..=MAX_SAFE_SEQ).contains(&n)) =>
                         Command::Input{seat,connection,seq:m["seq"].as_i64(),payload:m["payload"].clone()},
@@ -694,7 +735,7 @@ async fn connection(s: Service, id: Uuid, mut ws: WebSocket) {
                         Command::React{seat,connection,event,team_only}
                     },
                     Some("leave")=>Command::Leave{seat,connection},
-                    _=>{if !send(&mut ws,json!({"type":"error","code":"invalid_input"})).await{break;}continue}
+                    _=>{if !send(&mut codec,&mut ws,json!({"type":"error","code":"invalid_input"})).await{break;}continue}
                 };
                 if worker.try_send(cmd).is_err(){close(&mut ws,1013,"input queue full").await;break;}
             }

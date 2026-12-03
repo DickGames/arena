@@ -47,6 +47,8 @@ pub struct Manifest {
     pub game_id: String,
     pub contract: String,
     pub game_protocol: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_schema: Option<Value>,
     #[serde(default = "two", skip_serializing_if = "is_two")]
     pub min_seats: u32,
     #[serde(default = "two", skip_serializing_if = "is_two")]
@@ -98,6 +100,9 @@ fn is_two(x: &u32) -> bool {
 }
 impl Manifest {
     fn validate(&self) -> Result<()> {
+        if let Some(schema) = &self.wire_schema {
+            arena_wire::validate(schema)?;
+        }
         ensure!(
             slug(&self.game_id) && self.contract == "dickgames:match-rules@1.0.0",
             "unsupported game id or WIT contract"

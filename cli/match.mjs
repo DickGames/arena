@@ -155,6 +155,7 @@ export async function pack(dir) {
     gameId: slug,
     contract: "dickgames:match-rules@1.0.0",
     gameProtocol: m.gameProtocol,
+    wireSchema: m.wireSchema,
     rulesVersion: m.rulesVersion,
     ...(m.minSeats === undefined ? {} : { minSeats: m.minSeats }),
     ...(m.maxSeats === undefined ? {} : { maxSeats: m.maxSeats }),
