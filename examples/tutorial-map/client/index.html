@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width,initial-scale=1,viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#102923" />
+    <title>Сигнал маяка · Dick Games</title>
+    <link rel="stylesheet" href="./style.css" />
+    <script type="module" src="./play.js"></script>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div>
+          <p id="map-name">Портовая карта</p>
+          <h1>Сигнал маяка</h1>
+        </div>
+        <button id="exit" type="button">В гостиную ↗</button>
+      </header>
+      <section class="chart" aria-label="Карта поиска">
+        <div id="map" role="group" aria-label="Клетки карты"></div>
+      </section>
+      <footer>
+        <div>
+          <strong id="message" role="status" aria-live="polite"
+            >Соединяемся…</strong
+          >
+          <p id="hint">
+            Идите на одну клетку за ход. Найдите скрытый маяк раньше соперника.
+          </p>
+        </div>
+        <div class="compass" aria-label="Перемещение">
+          <button disabled aria-label="На север" data-direction="north">↑</button>
+          <button disabled aria-label="На запад" data-direction="west">←</button>
+          <button disabled aria-label="На юг" data-direction="south">↓</button>
+          <button disabled aria-label="На восток" data-direction="east">→</button>
+        </div>
+      </footer>
+    </main>
+  </body>
+</html>

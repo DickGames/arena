@@ -1,0 +1,1113 @@
+//! A match UUID pins one published ruleset. PostgreSQL owns its lifecycle and the
+//! outbox. Only the worker holding the unexpired fencing token may commit results.
+use crate::{artifacts::Registry, runtime::Instance};
+mod checkpoints;
+mod housekeeping;
+mod metrics;
+mod persistence;
+use anyhow::{Result, ensure};
+use axum::{
+    Json, Router,
+    extract::{
+        DefaultBodyLimit, Path, State, WebSocketUpgrade,
+        ws::{CloseFrame, Message, WebSocket},
+    },
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use checkpoints::{Checkpoint, Checkpoints, Snapshot};
+use hmac::{Hmac, Mac};
+use housekeeping::{Housekeeping, Lease};
+use metrics::Metrics;
+use persistence::MatchWrites;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::Sha256;
+use sqlx::{FromRow, PgPool};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use subtle::ConstantTimeEq;
+use tokio::sync::{Mutex, Semaphore, mpsc};
+use uuid::Uuid;
+
+const SCHEMA: &str = include_str!("../sql/matches.sql");
+const LEASE_SECS: i32 = 12;
+const MAX_WORKERS: usize = 256;
+const GRACE: Duration = Duration::from_secs(60);
+const MAX_SAFE_SEQ: i64 = 9_007_199_254_740_991;
+
+#[derive(Clone)]
+pub struct Service(Arc<Inner>);
+struct Inner {
+    pool: PgPool,
+    registry: Registry,
+    ticket_key: String,
+    admin_key: String,
+    club_url: String,
+    ranked_sink: Option<(String, String)>,
+    metrics: Arc<Metrics>,
+    http: reqwest::Client,
+    workers: Mutex<HashMap<Uuid, (Uuid, mpsc::Sender<Command>)>>,
+    leave_slots: Arc<Semaphore>,
+}
+#[derive(FromRow)]
+struct MatchRow {
+    id: Uuid,
+    game_id: String,
+    release_id: String,
+    client_entry: String,
+    game_protocol: i32,
+    checkpoint_schema: Option<i32>,
+    recovery: String,
+    seats: i32,
+    requested_map: Option<String>,
+    map_id: Option<String>,
+    config: Value,
+    seed: i64,
+    ranked: bool,
+    phase: String,
+    tick: i64,
+    clock_us: i64,
+    acknowledged: Vec<i64>,
+    checkpoint: Option<Vec<u8>>,
+    terminal: Option<Value>,
+    final_views: Option<Value>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Create {
+    game_id: String,
+    seats: u32,
+    map_id: Option<String>,
+    #[serde(default)]
+    ranked: bool,
+    #[serde(default = "empty_object")]
+    config: Value,
+}
+fn empty_object() -> Value {
+    json!({})
+}
+impl MatchRow {
+    fn describe(&self) -> Value {
+        json!({"matchId":self.id,"gameId":self.game_id,"release":self.release_id,
+        "gameProtocol":self.game_protocol,"checkpointSchema":self.checkpoint_schema,"mapId":self.map_id,
+        "clientPath":format!("/releases/{}/{}",self.release_id,self.client_entry),"recovery":self.recovery,"ranked":self.ranked})
+    }
+    fn matches(&self, c: &Create) -> bool {
+        self.ranked == c.ranked
+            && self.game_id == c.game_id
+            && self.seats == c.seats as i32
+            && self.requested_map == c.map_id
+            && self.config == c.config
+    }
+}
+#[derive(Debug)]
+struct Api(StatusCode, &'static str);
+impl IntoResponse for Api {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error":self.1}))).into_response()
+    }
+}
+fn db_error(e: sqlx::Error) -> Api {
+    tracing::error!(error=%e,"match database error");
+    Api(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable")
+}
+fn write_unavailable(e: impl std::fmt::Display) -> Api {
+    tracing::warn!(error=%e,"database write unavailable");
+    Api(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable")
+}
+fn admin(s: &Service, h: &HeaderMap) -> Result<(), Api> {
+    let provided = h
+        .get("X-Admin-Token")
+        .map(|v| v.as_bytes())
+        .unwrap_or_default();
+    if bool::from(s.0.admin_key.as_bytes().ct_eq(provided)) {
+        Ok(())
+    } else {
+        Err(Api(StatusCode::FORBIDDEN, "forbidden"))
+    }
+}
+pub fn router(s: Service) -> Router {
+    Router::new()
+        .route("/internal/matches/{id}", post(create))
+        .route("/internal/matches/{id}/leave", post(leave))
+        .route("/internal/stats", get(stats))
+        .route("/ws/{id}", get(upgrade))
+        .layer(DefaultBodyLimit::max(16 * 1024))
+        .with_state(s)
+}
+impl Service {
+    pub async fn new(
+        pool: PgPool,
+        registry: Registry,
+        ticket_secret: String,
+        club_url: String,
+        admin_token: String,
+    ) -> Result<Self> {
+        ensure!(
+            ticket_secret.len() >= 24 && admin_token.len() >= 24 && admin_token != ticket_secret,
+            "supply distinct ticket and admin credentials of at least 24 bytes"
+        );
+        let schema_pool = pool.clone();
+        let installed = registry
+            .writes()
+            .try_submit(async move { sqlx::raw_sql(SCHEMA).execute(&schema_pool).await })?;
+        installed.await??;
+        let ranked_sink = match (
+            std::env::var("DG_MATCH_RESULT_URL")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            std::env::var("DG_MATCH_RESULT_TOKEN")
+                .ok()
+                .filter(|s| !s.is_empty()),
+        ) {
+            (None, None) => None,
+            (Some(url), Some(token)) => {
+                let base = reqwest::Url::parse(&url)?;
+                ensure!(
+                    matches!(base.scheme(), "http" | "https")
+                        && base.has_host()
+                        && base.username().is_empty()
+                        && base.password().is_none()
+                        && base.query().is_none()
+                        && base.fragment().is_none(),
+                    "invalid result service URL"
+                );
+                ensure!(
+                    token.len() >= 32 && token != ticket_secret && token != admin_token,
+                    "separate Go result credential required"
+                );
+                Some((url.trim_end_matches('/').to_string(), token))
+            }
+            _ => anyhow::bail!("supply both DG_MATCH_RESULT_URL and DG_MATCH_RESULT_TOKEN"),
+        };
+        let s = Self(Arc::new(Inner {
+            ranked_sink,
+            // A stalled poll must leave connections available for ownership and commits.
+            leave_slots: Arc::new(Semaphore::new(
+                (pool.options().get_max_connections() as usize / 4).max(1),
+            )),
+            metrics: Default::default(),
+            pool,
+            registry,
+            ticket_key: ticket_secret,
+            admin_key: admin_token,
+            club_url: club_url.trim_end_matches('/').into(),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(4))
+                .build()?,
+            workers: Mutex::new(HashMap::new()),
+        }));
+        tokio::spawn(maintenance(Arc::downgrade(&s.0)));
+        tokio::spawn(delivery(Arc::downgrade(&s.0), false));
+        if s.0.ranked_sink.is_some() {
+            tokio::spawn(delivery(Arc::downgrade(&s.0), true));
+        }
+        Ok(s)
+    }
+    async fn row(&self, id: Uuid) -> Result<Option<MatchRow>, sqlx::Error> {
+        sqlx::query_as("SELECT * FROM dg_match.match_sessions WHERE id=$1")
+            .bind(id)
+            .fetch_optional(&self.0.pool)
+            .await
+    }
+    async fn worker(&self, id: Uuid) -> Result<mpsc::Sender<Command>> {
+        let mut active = self.0.workers.lock().await;
+        if let Some((_, tx)) = active.get(&id)
+            && !tx.is_closed()
+        {
+            return Ok(tx.clone());
+        }
+        ensure!(active.len() < MAX_WORKERS, "host at capacity");
+        let owner = Uuid::new_v4();
+        let (tx, rx) = mpsc::channel(256);
+        active.insert(id, (owner, tx.clone()));
+        let service = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = run_worker(&service, id, owner, rx).await {
+                tracing::warn!(%id,error=%e,"match worker stopped");
+            }
+            let mut workers = service.0.workers.lock().await;
+            if workers.get(&id).is_some_and(|(g, _)| *g == owner) {
+                workers.remove(&id);
+            }
+        });
+        Ok(tx)
+    }
+}
+async fn create(
+    State(s): State<Service>,
+    Path(id): Path<Uuid>,
+    h: HeaderMap,
+    Json(c): Json<Create>,
+) -> Result<Json<Value>, Api> {
+    admin(&s, &h)?;
+    if !(1..=32).contains(&c.seats) || !c.config.is_object() {
+        return Err(Api(StatusCode::BAD_REQUEST, "invalid_config"));
+    }
+    if let Some(row) = s.row(id).await.map_err(db_error)? {
+        return describe(row, &c);
+    }
+    let rel =
+        s.0.registry
+            .active(&c.game_id)
+            .await
+            .map_err(|_| Api(StatusCode::NOT_FOUND, "no_active_game"))?;
+    let m = &rel.manifest;
+    if !(m.min_seats..=m.max_seats).contains(&c.seats) {
+        return Err(Api(StatusCode::BAD_REQUEST, "invalid_seat_count"));
+    }
+    let map = c.map_id.as_ref().or(m.default_map.as_ref());
+    if map.is_some_and(|k| !m.maps.contains_key(k)) {
+        return Err(Api(StatusCode::BAD_REQUEST, "unknown_map"));
+    }
+    if c.ranked {
+        let Some((url, key)) = &s.0.ranked_sink else {
+            return Err(Api(StatusCode::UNPROCESSABLE_ENTITY, "ranking_unavailable"));
+        };
+        let response =
+            s.0.http
+                .get(format!("{url}/internal/matches/{id}/roster"))
+                .bearer_auth(key)
+                .send()
+                .await
+                .map_err(|_| Api(StatusCode::SERVICE_UNAVAILABLE, "ranking_unavailable"))?;
+        if response.status().is_server_error() {
+            return Err(Api(StatusCode::SERVICE_UNAVAILABLE, "ranking_unavailable"));
+        }
+        if !response.status().is_success() {
+            return Err(Api(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "missing_trusted_roster",
+            ));
+        }
+        let roster: Value = response
+            .json()
+            .await
+            .map_err(|_| Api(StatusCode::SERVICE_UNAVAILABLE, "invalid_roster_response"))?;
+        if roster["gameId"] != c.game_id
+            || roster["release"] != rel.id
+            || roster["seats"] != c.seats
+        {
+            return Err(Api(StatusCode::CONFLICT, "roster_conflict"));
+        }
+    }
+    let writes = s.0.registry.writes();
+    let map = map.cloned();
+    let receipt = writes
+        .try_submit(insert_match(s, id, c, rel, map))
+        .map_err(write_unavailable)?;
+    receipt.await.map_err(write_unavailable)?
+}
+
+async fn insert_match(
+    s: Service,
+    id: Uuid,
+    c: Create,
+    release: crate::artifacts::Release,
+    map: Option<String>,
+) -> Result<Json<Value>, Api> {
+    let m = &release.manifest;
+    let seed = (Uuid::new_v4().as_u128() as u32) as i64;
+    sqlx::query(
+        "INSERT INTO dg_match.match_sessions
+         (id,game_id,release_id,game_protocol,checkpoint_schema,recovery,seats,requested_map,
+          map_id,config,seed,acknowledged,client_entry,ranked)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT(id) DO NOTHING",
+    )
+    .bind(id)
+    .bind(&c.game_id)
+    .bind(&release.id)
+    .bind(m.game_protocol as i32)
+    .bind(m.checkpoint_schema.map(|v| v as i32))
+    .bind(&m.recovery)
+    .bind(c.seats as i32)
+    .bind(&c.map_id)
+    .bind(map)
+    .bind(&c.config)
+    .bind(seed)
+    .bind(vec![0i64; c.seats as usize])
+    .bind(&m.entry)
+    .bind(c.ranked)
+    .execute(&s.0.pool)
+    .await
+    .map_err(db_error)?;
+    describe(
+        s.row(id)
+            .await
+            .map_err(db_error)?
+            .ok_or(Api(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable"))?,
+        &c,
+    )
+}
+
+fn describe(r: MatchRow, c: &Create) -> Result<Json<Value>, Api> {
+    if r.matches(c) {
+        Ok(Json(r.describe()))
+    } else {
+        Err(Api(StatusCode::CONFLICT, "match_id_conflict"))
+    }
+}
+#[derive(Deserialize)]
+struct Leave {
+    role: u32,
+}
+async fn leave(
+    State(s): State<Service>,
+    Path(id): Path<Uuid>,
+    h: HeaderMap,
+    Json(q): Json<Leave>,
+) -> Result<StatusCode, Api> {
+    admin(&s, &h)?;
+    let r = s
+        .row(id)
+        .await
+        .map_err(db_error)?
+        .ok_or(Api(StatusCode::NOT_FOUND, "unknown_match"))?;
+    if q.role >= r.seats as u32 {
+        return Err(Api(StatusCode::BAD_REQUEST, "invalid_role"));
+    }
+    if r.terminal.is_none() {
+        let writes = s.0.registry.writes();
+        let recorded = writes
+            .try_submit(async move {
+                // Serialize with a concurrent finish so a late leave cannot recreate a
+                // row after the terminal transaction has cleared this match's leaves.
+                sqlx::query(
+                    "INSERT INTO dg_match.match_leaves(match_id,seat)
+                SELECT id,$2 FROM dg_match.match_sessions
+                WHERE id=$1 AND phase IN ('reserved','running') FOR SHARE
+                ON CONFLICT DO NOTHING",
+                )
+                .bind(id)
+                .bind(q.role as i32)
+                .execute(&s.0.pool)
+                .await
+                .map_err(db_error)?;
+                let _ = s.worker(id).await;
+                Ok::<(), Api>(())
+            })
+            .map_err(write_unavailable)?;
+        recorded.await.map_err(write_unavailable)??;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn stats(State(s): State<Service>, h: HeaderMap) -> Result<Json<Value>, Api> {
+    admin(&s, &h)?;
+    let (pending,running,finished):(i64,i64,i64)=sqlx::query_as("SELECT COUNT(*) FILTER(WHERE phase='reserved'),COUNT(*) FILTER(WHERE phase='running'),COUNT(*) FILTER(WHERE phase IN('finished','aborted')) FROM dg_match.match_sessions")
+        .fetch_one(&s.0.pool).await.map_err(db_error)?;
+    let unsent: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM dg_match.match_result_outbox WHERE delivered_at IS NULL",
+    )
+    .fetch_one(&s.0.pool)
+    .await
+    .map_err(db_error)?;
+    let pending_ranked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM dg_match.platform_result_outbox WHERE delivered_at IS NULL",
+    )
+    .fetch_one(&s.0.pool)
+    .await
+    .map_err(db_error)?;
+    let mut v = json!({"reservedMatches":pending,"activeMatches":running,"finishedMatches":finished,"pendingResults":unsent,"pendingRankedResults":pending_ranked});
+    s.0.metrics.append(&mut v).await;
+    Ok(Json(v))
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Ticket {
+    aud: String,
+    match_id: Uuid,
+    role: u32,
+    exp: u64,
+    game_id: String,
+    release: String,
+}
+fn verify(key: &str, token: &str, id: Uuid) -> Option<Ticket> {
+    if token.len() > 2048 {
+        return None;
+    }
+    let (payload, signature) = token.split_once('.')?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).ok()?;
+    mac.update(payload.as_bytes());
+    mac.verify_slice(&URL_SAFE_NO_PAD.decode(signature).ok()?)
+        .ok()?;
+    let t: Ticket = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    (t.aud == "match" && t.match_id == id && t.exp > now).then_some(t)
+}
+
+enum Command {
+    Attach {
+        seat: usize,
+        peer: Peer,
+    },
+    Detach {
+        seat: usize,
+        connection: Uuid,
+    },
+    Input {
+        seat: usize,
+        connection: Uuid,
+        seq: Option<i64>,
+        payload: Value,
+    },
+    Leave {
+        seat: usize,
+        connection: Uuid,
+    },
+}
+struct Peer {
+    connection: Uuid,
+    tx: mpsc::Sender<Frame>,
+}
+enum Frame {
+    State {
+        tick: i64,
+        ack: i64,
+        view: Value,
+        lease: Option<Lease>,
+    },
+    Json(Value),
+    Close(u16, &'static str),
+}
+async fn close(ws: &mut WebSocket, code: u16, reason: &'static str) {
+    let _ = ws
+        .send(Message::Close(Some(CloseFrame {
+            code,
+            reason: reason.into(),
+        })))
+        .await;
+}
+async fn send(ws: &mut WebSocket, v: Value) -> bool {
+    matches!(
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            ws.send(Message::Text(v.to_string().into()))
+        )
+        .await,
+        Ok(Ok(()))
+    )
+}
+async fn upgrade(State(s): State<Service>, Path(id): Path<Uuid>, ws: WebSocketUpgrade) -> Response {
+    ws.max_message_size(16 * 1024)
+        .max_frame_size(16 * 1024)
+        .on_upgrade(move |ws| connection(s, id, ws))
+}
+async fn connection(s: Service, id: Uuid, mut ws: WebSocket) {
+    let auth = match tokio::time::timeout(Duration::from_secs(5), ws.recv()).await {
+        Ok(Some(Ok(Message::Text(text)))) => serde_json::from_str::<Value>(&text).ok(),
+        _ => None,
+    };
+    let Some((claims, p)) = auth.as_ref().and_then(|a| {
+        (a["type"] == "auth").then_some(())?;
+        Some((
+            verify(&s.0.ticket_key, a["ticket"].as_str()?, id)?,
+            a.get("protocol").and_then(Value::as_u64),
+        ))
+    }) else {
+        close(&mut ws, 4401, "invalid ticket").await;
+        return;
+    };
+    if p.is_some_and(|n| n != 1 && n != 2) {
+        close(&mut ws, 4400, "unknown transport protocol").await;
+        return;
+    }
+    let row = match s.row(id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            close(&mut ws, 4404, "unknown match").await;
+            return;
+        }
+        Err(_) => {
+            close(&mut ws, 1013, "storage unavailable").await;
+            return;
+        }
+    };
+    if row.game_id != claims.game_id
+        || row.release_id != claims.release
+        || claims.role >= row.seats as u32
+    {
+        close(&mut ws, 4403, "ticket scope mismatch").await;
+        return;
+    }
+    let _connection = s.0.metrics.socket();
+    let seat = claims.role as usize;
+    let legacy = p != Some(2) && row.game_id == "tele-pong";
+    if let Some(terminal) = row.terminal.as_ref() {
+        let view = row.final_views.as_ref().and_then(|v| v.get(seat));
+        if let Some(v) = view {
+            send(
+                &mut ws,
+                state_message(id, row.tick, row.acknowledged[seat], v.clone(), legacy),
+            )
+            .await;
+        }
+        send(&mut ws, terminal.clone()).await;
+        close(&mut ws, 1000, "match ended").await;
+        return;
+    }
+    let Ok(worker) = s.worker(id).await else {
+        close(&mut ws, 1013, "server busy").await;
+        return;
+    };
+    let connection = Uuid::new_v4();
+    let (tx, mut outbound) = mpsc::channel(12);
+    if worker
+        .send(Command::Attach {
+            seat,
+            peer: Peer { connection, tx },
+        })
+        .await
+        .is_err()
+    {
+        close(&mut ws, 1013, "owner unavailable").await;
+        return;
+    }
+    let mut last_packet = Instant::now();
+    let mut allowance = 100.0f32;
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(12));
+    let mut rate_at = Instant::now();
+    loop {
+        tokio::select! {
+            frame=outbound.recv()=>match frame{
+                Some(Frame::State{tick,ack,view,lease})=>{
+                    let message = state_message(id,tick,ack,view,legacy);
+                    let delivered = if let Some(lease) = lease {
+                        // An expired live frame can precede a durable final frame in this queue.
+                        tokio::select! {
+                            biased;
+                            _ = lease.until_lost() => true,
+                            sent = send(&mut ws,message) => sent,
+                        }
+                    } else { send(&mut ws,message).await };
+                    if !delivered { break }
+                },
+                Some(Frame::Json(v))=>if !send(&mut ws,v).await{break},
+                Some(Frame::Close(code,reason))=>{close(&mut ws,code,reason).await;break},
+                None=>{close(&mut ws,1013,"reconnect to match owner").await;break},
+            },
+            _=heartbeat.tick()=>{
+                if last_packet.elapsed()>Duration::from_secs(45){break;}
+                if !matches!(tokio::time::timeout(Duration::from_secs(3),ws.send(Message::Ping(vec![].into()))).await,Ok(Ok(()))){break;}
+            },
+            msg=ws.recv()=>{
+                let Some(Ok(frame))=msg else{break};
+                last_packet=Instant::now();
+                let Message::Text(text)=frame else {if matches!(frame,Message::Close(_)){break;} continue};
+                allowance=(allowance+rate_at.elapsed().as_secs_f32()*100.).min(100.);rate_at=Instant::now();
+                if allowance<1.{close(&mut ws,4429,"rate limited").await;break};allowance-=1.;
+                let Ok(m)=serde_json::from_str::<Value>(&text) else {close(&mut ws,4400,"invalid message").await;break};
+                let cmd=match m["type"].as_str(){
+                    Some("input") if m.get("payload").is_some() && m["seq"].as_i64().is_some_and(|n|(1..=MAX_SAFE_SEQ).contains(&n)) =>
+                        Command::Input{seat,connection,seq:m["seq"].as_i64(),payload:m["payload"].clone()},
+                    Some("move") if legacy && m["y"].as_f64().is_some_and(f64::is_finite) =>
+                        Command::Input{seat,connection,seq:None,payload:json!({"type":"move","y":m["y"]})},
+                    Some("leave")=>Command::Leave{seat,connection},
+                    _=>{if !send(&mut ws,json!({"type":"error","code":"invalid_input"})).await{break;}continue}
+                };
+                if worker.try_send(cmd).is_err(){close(&mut ws,1013,"input queue full").await;break;}
+            }
+        }
+    }
+    let _ = worker.send(Command::Detach { seat, connection }).await;
+}
+fn state_message(id: Uuid, tick: i64, ack: i64, view: Value, legacy: bool) -> Value {
+    if legacy {
+        view
+    } else {
+        json!({"type":"state","matchId":id,"tick":tick,"ack":ack,"view":view})
+    }
+}
+async fn maintenance(weak: Weak<Inner>) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let Some(inner) = weak.upgrade() else { break };
+        let s = Service(inner);
+        let ids:Result<Vec<Uuid>,_>=sqlx::query_scalar("SELECT id FROM dg_match.match_sessions m WHERE (phase='running' AND lease_until<=now()) OR (phase='reserved' AND EXISTS(SELECT 1 FROM dg_match.match_leaves WHERE match_id=m.id)) ORDER BY created_at LIMIT 256")
+            .fetch_all(&s.0.pool).await;
+        if let Ok(ids) = ids {
+            for id in ids {
+                let _ = s.worker(id).await;
+            }
+        }
+    }
+}
+async fn delivery(weak: Weak<Inner>, ranked: bool) {
+    // Table names and endpoint suffixes are constants chosen here, never user input.
+    let table = if ranked {
+        "dg_match.platform_result_outbox"
+    } else {
+        "dg_match.match_result_outbox"
+    };
+    let claim = format!(
+        "WITH candidate AS (SELECT match_id FROM {table} WHERE delivered_at IS NULL AND next_try<=now() ORDER BY next_try LIMIT 1 FOR UPDATE SKIP LOCKED) UPDATE {table} o SET attempts=attempts+1,next_try=now()+make_interval(secs=>GREATEST(6,LEAST(60,2^LEAST(attempts+1,6)))::double precision) FROM candidate c WHERE o.match_id=c.match_id RETURNING o.match_id,o.payload"
+    );
+    let ack =
+        format!("UPDATE {table} SET delivered_at=now() WHERE match_id=$1 AND delivered_at IS NULL");
+    loop {
+        let Some(inner) = weak.upgrade() else { break };
+        let pending: Result<Option<(Uuid, Value)>, _> =
+            sqlx::query_as(&claim).fetch_optional(&inner.pool).await;
+        if let Ok(Some((id, payload))) = pending {
+            let (base, key, path) = if ranked {
+                let Some((url, key)) = &inner.ranked_sink else {
+                    return;
+                };
+                (url, key, "result")
+            } else {
+                (&inner.club_url, &inner.ticket_key, "finish")
+            };
+            let response = inner
+                .http
+                .post(format!("{base}/internal/matches/{id}/{path}"))
+                .bearer_auth(key)
+                .json(&payload)
+                .send()
+                .await;
+            if response.is_ok_and(|r| r.status().is_success()) {
+                let _ = sqlx::query(&ack).bind(id).execute(&inner.pool).await;
+            }
+        } else {
+            drop(inner);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+}
+// Every actor gets a fresh fence, even if this process already ran this match.
+// A paused worker cannot overwrite its successor's checkpoint or send its result.
+async fn acquire(s: &Service, id: Uuid, owner: Uuid) -> Result<Option<(MatchRow, Instant)>> {
+    let mut tx = s.0.pool.begin().await?;
+    let row:Option<MatchRow>=sqlx::query_as("SELECT * FROM dg_match.match_sessions WHERE id=$1 AND (phase='reserved' OR (phase='running' AND lease_until<=clock_timestamp())) FOR UPDATE")
+        .bind(id).fetch_optional(&mut *tx).await?;
+    let sent = Instant::now();
+    if row.is_some() {
+        sqlx::query("UPDATE dg_match.match_sessions SET phase='running',owner=$2,lease_until=clock_timestamp()+make_interval(secs=>$3) WHERE id=$1")
+            .bind(id).bind(owner).bind(LEASE_SECS as f64).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(row.map(|r| (r, sent)))
+}
+
+type Peers = Vec<Option<Peer>>;
+fn distribute(
+    peers: &Peers,
+    tick: i64,
+    ack: &[i64],
+    views: Vec<(usize, Value)>,
+    lease: Option<&Lease>,
+) {
+    for (seat, view) in views {
+        if let Some(peer) = &peers[seat] {
+            let _ = peer.tx.try_send(Frame::State {
+                tick,
+                ack: ack[seat],
+                view,
+                lease: lease.cloned(),
+            });
+        }
+    }
+}
+struct Step {
+    instance: Instance,
+    outcome: Option<Value>,
+    views: Vec<(usize, Value)>,
+    checkpoint: Option<Vec<u8>>,
+}
+async fn apply_step(
+    metrics: Arc<Metrics>,
+    lease: Lease,
+    mut instance: Instance,
+    clock: i64,
+    dt: u32,
+    events: Vec<Value>,
+    advance: bool,
+    view_seats: Vec<usize>,
+    seats: usize,
+    save: bool,
+) -> Result<Step> {
+    tokio::task::spawn_blocking(move || {
+        ensure!(lease.is_valid(), "match ownership lost before guest step");
+        let outcome = if advance {
+            {
+                let start = Instant::now();
+                let outcome = instance.advance((clock / 1000) as u64, dt, &Value::Array(events));
+                metrics.step(start.elapsed());
+                outcome?
+            }
+        } else {
+            None
+        };
+        let selected = if outcome.is_some() {
+            (0..seats).collect()
+        } else {
+            view_seats
+        };
+        let views = selected
+            .into_iter()
+            .map(|seat| Ok((seat, instance.view(seat as u32)?)))
+            .collect::<Result<_>>()?;
+        let checkpoint = if save && outcome.is_none() {
+            Some(instance.save()?)
+        } else {
+            None
+        };
+        Ok(Step {
+            instance,
+            outcome,
+            views,
+            checkpoint,
+        })
+    })
+    .await?
+}
+async fn run_worker(
+    s: &Service,
+    id: Uuid,
+    owner: Uuid,
+    mut rx: mpsc::Receiver<Command>,
+) -> Result<()> {
+    let service = s.clone();
+    let acquisition =
+        s.0.registry
+            .writes()
+            .try_submit(async move { acquire(&service, id, owner).await })?;
+    let Some((mut r, acquired_at)) = acquisition.await?? else {
+        return Ok(());
+    };
+    let n = r.seats as usize;
+    let mut housekeeping = Housekeeping::start(
+        s.0.pool.clone(),
+        id,
+        owner,
+        n,
+        acquired_at,
+        s.0.leave_slots.clone(),
+    );
+    let lease = housekeeping.lease();
+    let writes = MatchWrites::new(s.0.pool.clone(), id, owner, lease.clone());
+    housekeeping.ensure_owned()?;
+    let recovering = r.phase == "running";
+    if recovering
+        && (r.recovery == "abort"
+            || (r.checkpoint.is_none() && (r.tick > 0 || r.acknowledged.iter().any(|a| *a > 0))))
+    {
+        writes
+            .finish(&r, "aborted", "host_restart", None, &[])
+            .await??;
+        return Ok(());
+    }
+    // Slow artifact IO is retriable and may include cold compilation. Keep the
+    // lease alive while loading; a failed download cannot invalidate a saved game.
+    let prepare = async {
+        let release = s.0.registry.release(&r.release_id).await?;
+        let compiled = s.0.registry.compiled(&release).await?;
+        let map = s.0.registry.map(&release, r.map_id.as_deref()).await?;
+        Ok::<_, anyhow::Error>((
+            compiled,
+            map,
+            release.manifest.tick_hz,
+            release.manifest.snapshot_hz,
+        ))
+    };
+    let loaded = tokio::select! {
+        biased;
+        _ = housekeeping.until_lost() => anyhow::bail!("match ownership lost while loading"),
+        loaded = prepare => loaded,
+    };
+    let (compiled, map, hz, snap_hz) = match loaded {
+        Ok(ok) => ok,
+        Err(e) => {
+            let pool = s.0.pool.clone();
+            let phase = r.phase.clone();
+            let release = s.0.registry.writes().try_submit(async move {
+                sqlx::query("UPDATE dg_match.match_sessions SET phase=$3,owner=NULL,lease_until=CASE WHEN $3='running' THEN clock_timestamp()+interval '1 second' END WHERE id=$1 AND owner=$2 AND lease_until>clock_timestamp()")
+                    .bind(id).bind(owner).bind(phase).execute(&pool).await
+            })?;
+            release.await??;
+            return Err(e.context("load immutable match release"));
+        }
+    };
+    let config = json!({"matchId":id,"gameId":r.game_id,"release":r.release_id,"mapId":r.map_id,"seed":r.seed,"players":r.seats,"config":r.config});
+    let checkpoint = r.checkpoint.take();
+    let init = tokio::task::spawn_blocking(move || {
+        let mut instance = compiled.instantiate()?;
+        instance.set_map(map);
+        instance.init(&config)?;
+        if let Some(bytes) = checkpoint {
+            instance.restore(&bytes)?;
+        }
+        Ok::<_, anyhow::Error>(instance)
+    });
+    let initialized = tokio::select! {
+        biased;
+        _ = housekeeping.until_lost() => anyhow::bail!("match ownership lost during initialization"),
+        initialized = init => initialized.map_err(anyhow::Error::from).and_then(|result| result),
+    };
+    housekeeping.ensure_owned()?;
+    let mut instance = match initialized {
+        Ok(i) => i,
+        Err(e) => {
+            writes
+                .finish(&r, "aborted", "runtime_error", None, &[])
+                .await??;
+            return Err(e);
+        }
+    };
+    let mut peers: Peers = (0..n).map(|_| None).collect();
+    let mut absent = vec![Instant::now(); n];
+    let mut started = false;
+    let checkpoints = r.recovery == "checkpoint";
+    let mut events = Vec::new();
+    if recovering {
+        for seat in 0..n {
+            events.push(json!({"type":"presence","seat":seat,"online":false}));
+        }
+    }
+    let mut send_view = true;
+    let mut pending_ack = r.acknowledged.clone();
+    let mut tick_timer = tokio::time::interval(Duration::from_secs_f64(1. / (hz.max(1) as f64)));
+    tick_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut grace_timer = tokio::time::interval(Duration::from_millis(400));
+    grace_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_checkpoint = Instant::now();
+    let mut saves = Checkpoints::default();
+    let mut timed = Instant::now();
+    let clock_anchor = timed;
+    let initial_clock_us = r.clock_us;
+    let mut last_view = None;
+    let mut abandon_sent = false;
+    let mut leaves_sent = 0u32;
+    let (outcome, final_seats) = loop {
+        let mut ticked = false;
+        let mut check_grace = false;
+        let mut commands = Vec::new();
+        if events.is_empty() && !send_view {
+            tokio::select! {
+                cmd=rx.recv()=>if let Some(cmd)=cmd{commands.push(cmd)}else{return Ok(())},
+                scheduled=tick_timer.tick(),if hz>0=>{ticked=true;s.0.metrics.delay(tokio::time::Instant::now().saturating_duration_since(scheduled),Duration::from_secs_f64(1./hz as f64));},
+                _=grace_timer.tick()=>check_grace=true,
+                change=housekeeping.changed()=>change?,
+                committed=saves.committed(&writes)=>{
+                    let saved = committed?;
+                    housekeeping.ensure_owned()?;
+                    distribute(&peers, saved.tick, &saved.acknowledged, saved.views, Some(&lease));
+                }
+            }
+        }
+        housekeeping.ensure_owned()?;
+        while commands.len() < 64 {
+            match rx.try_recv() {
+                Ok(c) => commands.push(c),
+                Err(_) => break,
+            }
+        }
+        for cmd in commands {
+            match cmd {
+                Command::Attach { seat, peer } => {
+                    if let Some(old) = peers[seat].replace(peer) {
+                        let _ = old.tx.try_send(Frame::Close(4409, "seat replaced"));
+                    } else {
+                        events.push(json!({"type":"presence","seat":seat,"online":true}));
+                    }
+                    started |= peers.iter().all(Option::is_some);
+                    send_view = true;
+                }
+                Command::Detach { seat, connection }
+                    if peers[seat]
+                        .as_ref()
+                        .is_some_and(|p| p.connection == connection) =>
+                {
+                    peers[seat] = None;
+                    absent[seat] = Instant::now();
+                    events.push(json!({"type":"presence","seat":seat,"online":false}));
+                }
+                Command::Input {
+                    seat,
+                    connection,
+                    seq,
+                    payload,
+                } if peers[seat]
+                    .as_ref()
+                    .is_some_and(|p| p.connection == connection) =>
+                {
+                    let expected = pending_ack[seat] + 1;
+                    let seq = seq.unwrap_or(expected);
+                    if seq == expected {
+                        pending_ack[seat] = seq;
+                        events
+                            .push(json!({"type":"input","seat":seat,"seq":seq,"payload":payload}));
+                    } else if seq > expected {
+                        let _ = peers[seat].as_ref().unwrap().tx.try_send(Frame::Json(
+                            json!({"type":"error","code":"sequence_gap","expectedSeq":expected}),
+                        ));
+                    }
+                    if hz == 0 {
+                        send_view = true;
+                    }
+                }
+                Command::Leave { seat, connection }
+                    if peers[seat]
+                        .as_ref()
+                        .is_some_and(|p| p.connection == connection) =>
+                {
+                    let bit = 1u32 << seat;
+                    if leaves_sent & bit == 0 {
+                        leaves_sent |= bit;
+                        events.push(json!({"type":"leave","seat":seat}));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let unseen = housekeeping.leaves() & !leaves_sent;
+        if unseen != 0 {
+            leaves_sent |= unseen;
+            for seat in 0..n {
+                if unseen & (1u32 << seat) != 0 {
+                    events.push(json!({"type":"leave","seat":seat}));
+                }
+            }
+        }
+        if check_grace {
+            let grace = if started {
+                Duration::from_secs(25)
+            } else {
+                GRACE
+            };
+            if !abandon_sent
+                && peers
+                    .iter()
+                    .enumerate()
+                    .any(|(i, p)| p.is_none() && absent[i].elapsed() > grace)
+            {
+                abandon_sent = true;
+                events.push(json!({"type":"abandon"}));
+            }
+        }
+        // For a realtime game, inputs and presence can be applied immediately
+        // with zero elapsed time. Fixed simulation time advances only on timer ticks.
+        let changed = !events.is_empty();
+        let advance = changed || ticked;
+        let dt = if ticked && hz > 0 {
+            (((r.tick + 1) * 1_000_000 / hz as i64) - (r.tick * 1_000_000 / hz as i64)) as u32
+        } else if hz == 0 && changed {
+            timed.elapsed().as_micros().min(u32::MAX as u128) as u32
+        } else {
+            0
+        };
+        if ticked || (hz == 0 && changed) {
+            r.tick += 1;
+            timed = Instant::now();
+        }
+        if advance {
+            // Fixed dt drives physics; absolute match time (timers/deadlines)
+            // follows monotonic elapsed time even when the scheduler skips ticks.
+            r.clock_us = initial_clock_us
+                .saturating_add(clock_anchor.elapsed().as_micros().min(i64::MAX as u128) as i64);
+        }
+        let snapshot_due = last_view.is_none_or(|t: Instant| {
+            snap_hz > 0 && t.elapsed() >= Duration::from_secs_f64(1. / snap_hz as f64)
+        });
+        let show = send_view
+            || (checkpoints && changed)
+            || (advance && (snapshot_due || hz == 0 || (snap_hz == 0 && changed)));
+        let save = checkpoints
+            && (changed
+                || (advance && last_checkpoint.elapsed() >= Duration::from_secs(2))
+                || last_view.is_none()
+                || (send_view && saves.pending()));
+        if !advance && !show && !save {
+            continue;
+        }
+        let wanted = if show {
+            peers
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| p.as_ref().map(|_| i))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let step = apply_step(
+            s.0.metrics.clone(),
+            lease.clone(),
+            instance,
+            r.clock_us,
+            dt,
+            std::mem::take(&mut events),
+            advance,
+            wanted,
+            n,
+            save,
+        )
+        .await;
+        housekeeping.ensure_owned()?;
+        let step = match step {
+            Ok(step) => step,
+            Err(e) => break (Err(e), Vec::new()),
+        };
+        instance = step.instance;
+        r.acknowledged.clone_from(&pending_ack);
+        if let Some(result) = step.outcome {
+            break (Ok(Some(result)), step.views);
+        }
+        if abandon_sent {
+            break (Ok(None), Vec::new());
+        }
+        if let Some(bytes) = step.checkpoint {
+            saves.submit(
+                &writes,
+                Checkpoint {
+                    snapshot: Snapshot {
+                        tick: r.tick,
+                        clock: r.clock_us,
+                        acknowledged: r.acknowledged.clone(),
+                        views: step.views,
+                    },
+                    bytes,
+                },
+            );
+            last_checkpoint = Instant::now();
+        } else if show && !saves.pending() {
+            distribute(&peers, r.tick, &r.acknowledged, step.views, Some(&lease));
+        }
+        if show {
+            last_view = Some(Instant::now());
+            send_view = false;
+        }
+    };
+
+    // Simulation has ended. Finish only after all earlier checkpoint writes, then
+    // use the commit receipt to publish the durable result to connected seats.
+    saves.drain(&writes).await?;
+    let (status, reason, result) = match &outcome {
+        Ok(Some(result)) => {
+            let reason = result
+                .get("reason")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && s.len() <= 128)
+                .unwrap_or("completed");
+            ("finished", reason, Some(result))
+        }
+        Ok(None) => ("aborted", "abandoned", None),
+        Err(_) => ("aborted", "runtime_error", None),
+    };
+    let views: Vec<_> = final_seats.iter().map(|(_, view)| view.clone()).collect();
+    let committed = writes.finish(&r, status, reason, result, &views);
+    let message = committed.await??;
+    distribute(&peers, r.tick, &r.acknowledged, final_seats, None);
+    for peer in peers.iter().flatten() {
+        let _ = peer.tx.try_send(Frame::Json(message.clone()));
+        if result.is_some() {
+            let _ = peer.tx.try_send(Frame::Close(1000, "match ended"));
+        }
+    }
+    outcome
+        .map(|_| ())
+        .map_err(|e| e.context("rules component failed"))
+}

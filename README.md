@@ -1,0 +1,31 @@
+# Arena
+
+A Rust multiplayer host for WebAssembly game rules. Each match runs an isolated component. PostgreSQL stores coordination and recovery data. S3-compatible storage holds versioned game assets.
+
+## Build and test
+
+Use stable Rust, Node 24 and PostgreSQL 17 for integration tests.
+
+```sh
+rustup target add wasm32-wasip2
+for game in tutorial-map tele-pong; do
+  cargo build --locked --release --target wasm32-wasip2 --manifest-path examples/$game/Cargo.toml
+  cargo test --locked --manifest-path examples/$game/Cargo.toml
+done
+cargo test --locked --all-targets
+docker build -f deploy/Dockerfile .
+```
+
+Set DG_MATCH_TEST_DATABASE_URL to a disposable PostgreSQL database to exercise persistence. See the [CI workflow](.github/workflows/test.yml).
+
+## Integration
+
+The [WIT interface](wit/rules.wit) owns the rules ABI. Implement the [Rust Game trait](sdk/rust/src/lib.rs), export your rules and use the [browser SDK](sdk/browser/match-v1.js). The [tutorial](examples/tutorial-map) demonstrates per-seat views and checkpoint recovery.
+
+Run the host with DATABASE_URL, DG_ADMIN_TOKEN, DG_TICKET_SECRET, DG_CLUB_URL (application callback base), S3_ENDPOINT, S3_BUCKET, S3_READ_KEY, S3_READ_SECRET, S3_WRITE_KEY and S3_WRITE_SECRET. Configure separate application and publishing credentials with DG_CLUB_TOKEN and DG_PUBLISH_TOKEN. Use a private network for the host. The default listener is 127.0.0.1:18841.
+
+## Engine compatibility
+
+Run `scripts/check-engine.sh /path/to/engine` with a checkout of [Engine](https://github.com/DickGames/engine). The tutorial emits two real seat views across a move and checkpoint restore. Engine consumes replay schema v1 and checks interpolation. The test runs natively. Arena itself has no renderer dependency.
+
+MIT licensed. See [LICENSE](LICENSE).

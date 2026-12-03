@@ -1,0 +1,20 @@
+{
+  "slug": "tutorial-map",
+  "title": "Сигнал маяка",
+  "multiplayer": {
+    "component": "target/wasm32-wasip2/release/tutorial_map.wasm",
+    "clientDir": "client",
+    "entry": "index.html",
+    "gameProtocol": 1,
+    "rulesVersion": 1,
+    "recovery": "checkpoint",
+    "checkpointSchema": 1,
+    "tickHz": 0,
+    "snapshotHz": 0,
+    "defaultMap": "harbor",
+    "maps": {
+      "harbor": "maps/harbor.json",
+      "garden": "maps/garden.json"
+    }
+  }
+}

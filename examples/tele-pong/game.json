@@ -1,0 +1,14 @@
+{
+  "slug": "tele-pong",
+  "title": "Теле-понг",
+  "multiplayer": {
+    "component": "target/wasm32-wasip2/release/tele_pong.wasm",
+    "clientDir": "client",
+    "entry": "index.html",
+    "gameProtocol": 1,
+    "rulesVersion": 1,
+    "recovery": "abort",
+    "tickHz": 60,
+    "snapshotHz": 20
+  }
+}

@@ -1,0 +1,552 @@
+import assert from 'node:assert/strict';
+import { randomUUID, randomBytes, createHash, createHmac } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, mkdir, readFile, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { createInterface } from 'node:readline';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
+
+const dsn = new URL(process.env.DG_MATCH_TEST_DATABASE_URL);
+assert.ok(
+  ['localhost', '127.0.0.1', '[::1]'].includes(dsn.hostname),
+  'use an isolated local PostgreSQL database',
+);
+const temp = await mkdtemp(join(tmpdir(), 'dg-match-qa-'));
+const blobs = join(temp, 'blobs');
+await mkdir(blobs);
+const admin = randomBytes(32).toString('hex'),
+  key = randomBytes(32).toString('hex'),
+  resultKey = randomBytes(32).toString('hex');
+const children = new Set(),
+  sockets = new Set(),
+  delivered = new Map(),
+  attempted = new Set();
+const rankedRosters = new Map(),
+  platformAttempts = new Set(),
+  platformDelivered = new Map();
+let accept = false,
+  acceptRanked = false,
+  number = 0;
+const club = createServer(async (req, res) => {
+  const [, , , matchId, action] = req.url.split('/');
+  if (action === 'roster') {
+    assert.equal(req.method, 'GET');
+    assert.equal(req.headers.authorization, 'Bearer ' + resultKey);
+    const roster = rankedRosters.get(matchId);
+    res
+      .writeHead(roster ? 200 : 404, { 'Content-Type': 'application/json' })
+      .end(JSON.stringify(roster || {}));
+    return;
+  }
+  if (action === 'result') {
+    assert.equal(req.headers.authorization, 'Bearer ' + resultKey);
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const msg = JSON.parse(Buffer.concat(chunks));
+    assert.equal(msg.matchId, matchId);
+    platformAttempts.add(matchId);
+    if (acceptRanked) platformDelivered.set(matchId, msg);
+    res.writeHead(acceptRanked ? 204 : 503).end();
+    return;
+  }
+  assert.equal(req.headers.authorization, 'Bearer ' + key);
+  const body = [];
+  for await (const chunk of req) body.push(chunk);
+  const result = JSON.parse(Buffer.concat(body));
+  assert.equal(req.url, '/internal/matches/' + result.matchId + '/finish');
+  attempted.add(result.matchId);
+  if (accept) {
+    const prior = delivered.get(result.matchId);
+    if (prior) assert.deepEqual(prior, result);
+    delivered.set(result.matchId, result);
+  }
+  res.writeHead(accept ? 204 : 503).end();
+});
+await new Promise((resolve) => club.listen(0, '127.0.0.1', resolve));
+async function wait(fn, ms = 12000, interval = 35) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const res = await fn();
+    if (res) return res;
+    await pause(interval);
+  }
+  throw Error('Timed out: ' + String(fn).slice(0, 135));
+}
+async function start() {
+  const file = join(temp, 'port-' + ++number);
+  const child = spawn(
+    process.env.DG_FIXTURE_BINARY,
+    ['--exact', 'serve_lifecycle_fixture', '--nocapture'],
+    {
+      stdio: ['ignore', 'ignore', 'inherit'],
+      env: {
+        ...process.env,
+        DG_LIFECYCLE_FIXTURE: blobs,
+        DG_PORT_FILE: file,
+        DG_ADMIN_TOKEN: admin,
+        DG_TICKET_SECRET: key,
+        DG_MATCH_RESULT_TOKEN: resultKey,
+        DG_MATCH_RESULT_URL: 'http://127.0.0.1:' + club.address().port,
+        DG_CLUB_URL: 'http://127.0.0.1:' + club.address().port,
+      },
+    },
+  );
+  children.add(child);
+  const port = await wait(async () => {
+    if (child.exitCode !== null)
+      throw Error('fixture exited ' + child.exitCode);
+    return readFile(file, 'utf8').catch(() => false);
+  });
+  return { child, url: 'http://127.0.0.1:' + port };
+}
+async function stop(host) {
+  if (host.child.exitCode !== null || host.child.signalCode !== null) return;
+  const ended = once(host.child, 'exit');
+  host.child.kill('SIGKILL');
+  await ended;
+  children.delete(host.child);
+}
+async function api(host, path, body, expected = 200) {
+  const res = await fetch(host.url + path, {
+    method: 'POST',
+    headers: { 'X-Admin-Token': admin, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  assert.equal(res.status, expected, path + ' ' + text.slice(0, 350));
+  return text ? JSON.parse(text) : undefined;
+}
+async function release(host, id, version) {
+  const map = id !== 'tele-pong',
+    source = map ? 'tutorial-map' : 'tele-pong',
+    root = 'examples/' + source;
+  const files = {};
+  async function put(name, body, type, visibility) {
+    const digest = createHash('sha256').update(body).digest('hex');
+    const res = await fetch(host.url + '/internal/blobs/' + digest, {
+      method: 'PUT',
+      headers: { 'X-Admin-Token': admin },
+      body,
+    });
+    assert.ok(res.ok, (await res.text()).slice(0, 200));
+    files[name] = { digest, size: body.length, contentType: type, visibility };
+  }
+  const wasm = await readFile(
+    root +
+      '/target/wasm32-wasip2/release/' +
+      source.replaceAll('-', '_') +
+      '.wasm',
+  );
+  await put('rules.wasm', wasm, 'application/wasm', 'private');
+  await put(
+    'play.html',
+    Buffer.from('<title>QA ' + version + '</title>'),
+    'text/html',
+    'public',
+  );
+  const maps = {};
+  if (map) {
+    for (const name of version === 1 ? ['harbor'] : ['harbor', 'garden']) {
+      maps[name] = 'maps/' + name + '.json';
+      await put(
+        maps[name],
+        await readFile(root + '/' + maps[name]),
+        'application/json',
+        'private',
+      );
+    }
+  }
+  const body = {
+    gameId: id,
+    contract: 'dickgames:match-rules@1.0.0',
+    gameProtocol: 1,
+    rulesVersion: version,
+    recovery: map ? 'checkpoint' : 'abort',
+    checkpointSchema: map ? 1 : null,
+    component: 'rules.wasm',
+    entry: 'play.html',
+    tickHz: map ? 0 : 60,
+    snapshotHz: map ? 0 : 20,
+    defaultMap: map ? (version === 1 ? 'harbor' : 'garden') : null,
+    maps,
+    files,
+  };
+  const r = await api(host, '/internal/releases', body);
+  await api(host, '/internal/games/' + id + '/activate/' + r.release, {});
+  return r.release;
+}
+function ticket(id, gameId, release, role, extra = {}) {
+  const payload = Buffer.from(
+    JSON.stringify({
+      aud: 'match',
+      matchId: id,
+      gameId,
+      release,
+      role,
+      exp: Math.floor(Date.now() / 1000) + 120,
+      ...extra,
+    }),
+  ).toString('base64url');
+  return (
+    payload +
+    '.' +
+    createHmac('sha256', key).update(payload).digest('base64url')
+  );
+}
+async function connect(host, id, t, protocol = 2) {
+  const ws = new WebSocket(host.url.replace('http:', 'ws:') + '/ws/' + id),
+    messages = [];
+  sockets.add(ws);
+  const closed = new Promise((resolve) =>
+    ws.addEventListener('close', (e) => resolve(e.code)),
+  );
+  ws.addEventListener('message', (e) => messages.push(JSON.parse(e.data)));
+  await once(ws, 'open');
+  const send = (m) => ws.send(JSON.stringify(m));
+  send({ type: 'auth', ticket: t, protocol });
+  async function next(test, ms) {
+    return wait(() => {
+      const i = messages.findIndex(test);
+      return i >= 0 ? messages.splice(i, 1)[0] : false;
+    }, ms);
+  }
+  return {
+    ws,
+    send,
+    next,
+    closed,
+    state: (test = () => true) => next((m) => m.type === 'state' && test(m)),
+  };
+}
+// Use one private SQL transaction for the lock and the observer. PostgreSQL
+// confirms that the game's specific statement is waiting before we test its WS.
+async function withDatabaseLock(lock, exercise) {
+  const pg = spawn('psql', ['-XqAtw', '-v', 'ON_ERROR_STOP=1'], {
+    env: {
+      ...process.env,
+      PGHOST: dsn.hostname.replace(/^\[|\]$/g, ''),
+      PGPORT: dsn.port || '5432',
+      PGUSER: decodeURIComponent(dsn.username),
+      PGPASSWORD: decodeURIComponent(dsn.password),
+      PGDATABASE: decodeURIComponent(dsn.pathname.slice(1)),
+    },
+    stdio: ['pipe', 'pipe', 'inherit'],
+  });
+  const exit = once(pg, 'close');
+  const reader = createInterface({ input: pg.stdout })[Symbol.asyncIterator]();
+  async function query(sql) {
+    pg.stdin.write(sql + ';\n\\echo end-of-query\n');
+    const rows = [];
+    for (;;) {
+      const line = await reader.next();
+      assert.ok(!line.done, 'test SQL connection closed');
+      if (line.value === 'end-of-query') return rows;
+      rows.push(line.value);
+    }
+  }
+  async function waitBlocked(prefix) {
+    // pg_stat_activity can otherwise return the transaction's first snapshot.
+    await wait(async () => {
+      const rows = await query(`SELECT pg_stat_clear_snapshot();
+        SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+          AND lower(query) LIKE '${prefix}%' AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))`);
+      return rows.at(-1) === 't';
+    }, 6500, 100);
+  }
+  try {
+    await query("BEGIN; SET LOCAL lock_timeout = '4s'; SET LOCAL idle_in_transaction_session_timeout = '25s'; " + lock);
+    await exercise(query, waitBlocked);
+  } finally {
+    if (pg.exitCode === null && !pg.stdin.destroyed) pg.stdin.end('ROLLBACK;\n\\q\n');
+    assert.equal((await exit)[0], 0, 'test SQL session failed');
+  }
+}
+
+const matchLock = (id) => `SELECT id FROM dg_match.match_sessions WHERE id='${id}' FOR UPDATE`;
+const renewPrefix = 'update dg_match.match_sessions set lease_until=';
+async function isolatedPair(host, game, releaseId) {
+  const id = randomUUID();
+  await api(host, '/internal/matches/' + id, { gameId: game, seats: 2 });
+  const pair = await Promise.all([0, 1].map((seat) => connect(host, id, ticket(id, game, releaseId, seat))));
+  await Promise.all(pair.map((peer) => peer.state((m) => m.view.phase === 'live')));
+  return { id, pair };
+}
+
+async function pongDuringHousekeeping(host, releaseId) {
+  const { id, pair: [left] } = await isolatedPair(host, 'tele-pong', releaseId);
+  let seq = 0;
+  for (const [lock, statement] of [
+    ['LOCK TABLE dg_match.match_leaves IN ACCESS EXCLUSIVE MODE', 'select seat from dg_match.match_leaves'],
+    [matchLock(id), renewPrefix],
+  ]) {
+    await withDatabaseLock(lock, async (_query, blocked) => {
+      await blocked(statement);
+      left.send({ type: 'input', seq: ++seq, payload: { type: 'move', y: 120 } });
+      const fresh = await left.next((m) => m.type === 'state' && m.ack === seq, 2500);
+      await left.next((m) => m.type === 'state' && m.ack === seq && m.tick > fresh.tick && m.view.phase === 'live', 2500);
+    });
+  }
+  left.send({ type: 'leave' });
+  await left.next((m) => m.type === 'finished' && m.reason === 'left');
+}
+
+async function checkpointAndExpiry(host, releaseId) {
+  const { id, pair: [left, right] } = await isolatedPair(host, 'tutorial-map', releaseId);
+  const row = `FROM dg_match.match_sessions WHERE id='${id}'`;
+  await withDatabaseLock(matchLock(id), async (query, blocked) => {
+    left.send({ type: 'input', seq: 1, payload: { type: 'step', direction: 'north' } });
+    await blocked('update dg_match.match_sessions set tick=');
+    // The first checkpoint still holds the write slot. Subsequent commands are
+    // accepted in memory even though it is now the other player's turn.
+    for (const seq of [2, 3]) {
+      const payload = { type: 'step', direction: 'north' };
+      left.send({ type: 'input', seq, payload });
+      left.send({ type: 'input', seq: 99, payload });
+      await left.next((m) => m.code === 'sequence_gap' && m.expectedSeq === seq + 1, 2500);
+    }
+    assert.deepEqual(await query('SELECT acknowledged[1] ' + row), ['0']);
+    await assert.rejects(left.next((m) => m.type === 'state' && m.ack > 0, 200), /Timed out/);
+  });
+  const committed = await left.state((m) => m.ack === 3);
+  assert.equal(committed.view.moves, 1);
+
+  const pending = { type: 'input', seq: 1, payload: { type: 'step', direction: 'north' } };
+  // A turn-based match cannot finish on score while its lease expires.
+  // Keep the row locked past the actual DB deadline without killing the host.
+  await withDatabaseLock(matchLock(id), async (query, blocked) => {
+    assert.deepEqual(await query('SELECT acknowledged[1], checkpoint IS NOT NULL ' + row), ['3|t']);
+    await blocked(renewPrefix);
+    right.send(pending);
+    const [ms] = await query('SELECT ceil(1000 * extract(epoch FROM lease_until - clock_timestamp()))::int ' + row);
+    assert.ok(Number(ms) >= 0 && Number(ms) <= 15000, 'expected a live short lease');
+    await pause(Number(ms) + 50);
+    assert.deepEqual(await query('SELECT lease_until <= clock_timestamp() ' + row), ['t']);
+    await wait(() => left.ws.readyState === WebSocket.CLOSED && right.ws.readyState === WebSocket.CLOSED, 2500);
+    assert.equal(await left.closed, 1013);
+    assert.equal(await right.closed, 1013);
+    assert.deepEqual(await query('SELECT acknowledged[2] ' + row), ['0']);
+    await assert.rejects(right.next((m) => m.type === 'state' && m.ack === 1, 70), /Timed out/);
+  });
+
+  const resumed = await connect(host, id, ticket(id, 'tutorial-map', releaseId, 0));
+  const peer = await connect(host, id, ticket(id, 'tutorial-map', releaseId, 1));
+  const recovered = await resumed.state((m) => m.view.phase === 'live' && m.view.online.every(Boolean));
+  assert.equal(recovered.ack, 3);
+  assert.equal(recovered.view.moves, 1);
+  assert.deepEqual(recovered.view.position, committed.view.position);
+  const rightRestored = await peer.state((m) => m.view.phase === 'live' && m.view.online.every(Boolean));
+  assert.equal(rightRestored.ack, 0);
+  assert.equal(rightRestored.view.moves, 1);
+  peer.send(pending);
+  const replay = await peer.state((m) => m.ack === 1);
+  assert.equal(replay.view.moves, 2);
+  assert.deepEqual(replay.view.position, [4, 1]);
+  await withDatabaseLock(matchLock(id), async (query, blocked) => {
+    peer.send({ type: 'leave' });
+    await blocked('update dg_match.match_sessions set phase=');
+    assert.deepEqual(await query('SELECT phase ' + row), ['running']);
+    assert.deepEqual(await query(`SELECT count(*) FROM dg_match.match_result_outbox WHERE match_id='${id}'`), ['0']);
+    await assert.rejects(resumed.next((m) => m.type === 'finished', 200), /Timed out/);
+  });
+  await resumed.next((m) => m.type === 'finished' && m.reason === 'left');
+}
+try {
+  const first = await start();
+  const a = await release(first, 'tutorial-map', 1),
+    pong = await release(first, 'tele-pong', 1);
+  await pongDuringHousekeeping(first, pong);
+  await checkpointAndExpiry(first, a);
+  const id = randomUUID(),
+    pongId = randomUUID(),
+    rankedID = randomUUID(),
+    createRoute = '/internal/matches/' + id;
+  const mapArgs = { gameId: 'tutorial-map', seats: 2, mapId: 'harbor' };
+  const pinned = await Promise.all(
+    Array.from({ length: 5 }, () => api(first, createRoute, mapArgs)),
+  );
+  assert.ok(
+    pinned.every(
+      (p) =>
+        p.release === a && p.clientPath === '/releases/' + a + '/play.html',
+    ),
+  );
+  await api(first, createRoute, { ...mapArgs, mapId: 'garden' }, 409);
+  await api(first, '/internal/matches/' + pongId, {
+    gameId: 'tele-pong',
+    seats: 2,
+  });
+  const mapTicket = (role) => ticket(id, 'tutorial-map', a, role);
+  const l = await connect(first, id, mapTicket(0)),
+    r = await connect(first, id, mapTicket(1));
+  const lstart = await l.state((m) => m.view.phase === 'live'),
+    rstart = await r.state((m) => m.view.phase === 'live');
+  assert.equal(lstart.view.map.title, 'Старый порт');
+  assert.notDeepEqual(lstart.view.position, rstart.view.position);
+  assert.notDeepEqual(lstart.view.visited, rstart.view.visited);
+  const newer = await release(first, 'tutorial-map', 2);
+  assert.notEqual(newer, a);
+  assert.equal((await api(first, createRoute, mapArgs)).release, a);
+  const nextID = randomUUID();
+  const freshRoute = '/internal/matches/' + nextID;
+  const defaultMap = { gameId: 'tutorial-map', seats: 2 };
+  const garden = await api(first, freshRoute, defaultMap);
+  assert.equal(garden.release, newer);
+  assert.equal(garden.mapId, 'garden');
+  const gardener = await connect(first, nextID, ticket(nextID, 'tutorial-map', newer, 0));
+  assert.equal((await gardener.state()).view.map.title, 'Сад фонарей');
+  await api(first, '/internal/games/tutorial-map/rollback', {});
+  const rolledBack = await api(first, '/internal/matches/' + randomUUID(), defaultMap);
+  assert.equal(rolledBack.release, a);
+  assert.equal(rolledBack.mapId, 'harbor');
+  assert.deepEqual(await api(first, freshRoute, defaultMap), garden);
+  const rankRelease = await release(first, 'ranked-fixture', 1),
+    rankPath = '/internal/matches/' + rankedID,
+    rankBody = { gameId: 'ranked-fixture', seats: 2, ranked: true };
+  await api(first, rankPath, rankBody, 422);
+  rankedRosters.set(rankedID, {
+    gameId: 'ranked-fixture',
+    release: a,
+    seats: 2,
+  });
+  await api(first, rankPath, rankBody, 409);
+  rankedRosters.set(rankedID, {
+    gameId: 'ranked-fixture',
+    release: rankRelease,
+    seats: 2,
+  });
+  assert.equal((await api(first, rankPath, rankBody)).ranked, true);
+  await api(first, rankPath + '/leave', { role: 1 }, 204);
+  await wait(() => platformAttempts.has(rankedID));
+  assert.equal(
+    await (
+      await connect(first, id, ticket(id, 'tutorial-map', newer, 0))
+    ).closed,
+    4403,
+  );
+  assert.equal(
+    await (
+      await connect(
+        first,
+        id,
+        ticket(id, 'tutorial-map', a, 0, { aud: 'club' }),
+      )
+    ).closed,
+    4401,
+  );
+  const expired = await connect(first, id, ticket(id, 'tutorial-map', a, 0, { exp: 1 }));
+  assert.equal(await expired.closed, 4401);
+  const unknown = randomUUID();
+  assert.equal(
+    await (
+      await connect(first, unknown, ticket(unknown, 'tutorial-map', a, 0))
+    ).closed,
+    4404,
+  );
+  l.send({
+    type: 'input',
+    seq: 2,
+    payload: { type: 'step', direction: 'north' },
+  });
+  assert.equal((await l.next((m) => m.code === 'sequence_gap')).expectedSeq, 1);
+  const input = {
+    type: 'input',
+    seq: 1,
+    payload: { type: 'step', direction: 'north' },
+  };
+  l.send(input);
+  const accepted = await l.state((m) => m.ack === 1);
+  assert.equal(accepted.view.moves, 1);
+  assert.equal(accepted.view.map.title, 'Старый порт');
+  assert.deepEqual(accepted.view.position, [0, 0]);
+  l.send(input);
+  assert.equal((await l.state((m) => m.ack === 1)).view.moves, 1);
+  const p = await connect(
+    first,
+    pongId,
+    ticket(pongId, 'tele-pong', pong, 0),
+    1,
+  );
+  const q = await connect(
+    first,
+    pongId,
+    ticket(pongId, 'tele-pong', pong, 1),
+    1,
+  );
+  await q.next((m) => m.type === 'state' && m.phase === 'live');
+  p.send({ type: 'move', y: 20 });
+  await p.next((m) => m.type === 'state' && m.paddles[0] === 50);
+  const standby = await start();
+  const conflict = await connect(standby, id, mapTicket(0));
+  assert.equal(await conflict.closed, 1013);
+  await stop(first);
+  // The standby recovers without waiting for a client to request the crashed matches.
+  await wait(() => attempted.has(pongId), 24000);
+  const resume = await connect(standby, id, mapTicket(0)),
+    peer = await connect(standby, id, mapTicket(1));
+  const restored = await resume.state(
+    (m) => m.view.phase === 'live' && m.view.online.every(Boolean),
+  );
+  assert.equal(restored.ack, 1);
+  assert.equal(restored.view.moves, 1);
+  assert.deepEqual(restored.view.position, [0, 0]);
+  resume.send(input);
+  assert.equal((await resume.state((m) => m.ack === 1)).view.moves, 1);
+  const replaced = await connect(standby, id, mapTicket(1));
+  assert.equal(await peer.closed, 4409);
+  await replaced.state();
+  const dead = await connect(
+    standby,
+    pongId,
+    ticket(pongId, 'tele-pong', pong, 0),
+  );
+  const ended = await dead.next((m) => m.type === 'finished');
+  assert.equal(ended.status, 'aborted');
+  assert.equal(ended.reason, 'host_restart');
+  assert.equal(ended.score, undefined);
+  await api(standby, createRoute + '/leave', { role: 0 }, 204);
+  const terminal = await resume.next((m) => m.type === 'finished');
+  assert.equal(terminal.status, 'finished');
+  assert.equal(terminal.reason, 'left');
+  await wait(() => attempted.has(id));
+  await stop(standby);
+  accept = true;
+  const third = await start();
+  await wait(() => delivered.has(id) && delivered.has(pongId), 18000);
+  assert.ok(!platformDelivered.has(rankedID));
+  acceptRanked = true;
+  await wait(() => platformDelivered.has(rankedID), 30000);
+  assert.deepEqual([...platformAttempts], [rankedID]);
+  assert.deepEqual(platformDelivered.get(rankedID), delivered.get(rankedID));
+  const stats = await (
+    await fetch(third.url + '/internal/stats', {
+      headers: { 'X-Admin-Token': admin },
+    })
+  ).json();
+  assert.ok(
+    stats.residentBytes > 0 &&
+      Number.isInteger(stats.activeSockets) &&
+      Number.isInteger(stats.missedTicks),
+  );
+  assert.deepEqual(delivered.get(id), terminal);
+  assert.deepEqual(delivered.get(pongId), ended);
+  const final = await connect(third, id, mapTicket(0));
+  const finalView = await final.state();
+  assert.equal(finalView.view.moves, 1);
+  assert.equal(finalView.ack, 1);
+  assert.deepEqual(await final.next((m) => m.type === 'finished'), terminal);
+  console.log(
+    'PASS progress during blocked database operations, expiry, durable checkpoint acknowledgements, pinned releases, private views, input sequence, two owners, crash abort/restore, seat replacement and durable result delivery',
+  );
+} finally {
+  for (const socket of sockets) socket.close();
+  for (const child of children) {
+    if (child.exitCode === null && child.signalCode === null)
+      child.kill('SIGKILL');
+  }
+  club.closeAllConnections();
+  club.close();
+  await rm(temp, { recursive: true, force: true });
+}

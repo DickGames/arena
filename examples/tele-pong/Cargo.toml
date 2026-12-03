@@ -1,0 +1,11 @@
+[package]
+name = "tele-pong"
+version = "1.0.0"
+edition = "2021"
+[lib]
+crate-type = ["cdylib","rlib"]
+[dependencies]
+dg-match-sdk = { path = "../../sdk/rust" }
+serde = { version = "1", default-features = false, features = ["derive","alloc"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+libm = "0.2"

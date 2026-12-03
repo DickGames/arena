@@ -1,0 +1,26 @@
+name: dickgames-match-local
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: dgmatch
+      POSTGRES_PASSWORD: ${LOCAL_DB_SECRET:?}
+      POSTGRES_DB: matches
+    ports: ["127.0.0.1:18842:5432"]
+    volumes: [db:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL","pg_isready -U dgmatch -d matches"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+  store:
+    image: ${DG_LOCAL_MINIO_IMAGE:-quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z}
+    command: server /data
+    environment:
+      MINIO_ROOT_USER: dg-local-operator
+      MINIO_ROOT_PASSWORD: ${LOCAL_S3_SECRET:?}
+    ports: ["127.0.0.1:18843:9000"]
+    volumes: [objects:/data]
+volumes:
+  db:
+  objects:
