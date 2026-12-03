@@ -9,6 +9,90 @@
     "rulesVersion": 1,
     "recovery": "abort",
     "tickHz": 60,
-    "snapshotHz": 20
+    "snapshotHz": 20,
+    "wireSchema": {
+      "Input": {
+        "type": [
+          1,
+          "string"
+        ],
+        "y": [
+          2,
+          "float"
+        ]
+      },
+      "View": {
+        "paddles": [
+          1,
+          "float[]"
+        ],
+        "ball": [
+          2,
+          "Ball"
+        ],
+        "remainingMs": [
+          3,
+          "uint32"
+        ],
+        "serveMs": [
+          4,
+          "uint32"
+        ]
+      },
+      "Round": {
+        "phase": [
+          1,
+          "string"
+        ],
+        "score": [
+          2,
+          "uint32[]"
+        ],
+        "online": [
+          3,
+          "bool[]"
+        ],
+        "reason": [
+          4,
+          "string"
+        ],
+        "type": [
+          5,
+          "string"
+        ],
+        "matchId": [
+          6,
+          "string"
+        ]
+      },
+      "Ball": {
+        "x": [
+          1,
+          "float"
+        ],
+        "y": [
+          2,
+          "float"
+        ],
+        "vx": [
+          3,
+          "float"
+        ],
+        "vy": [
+          4,
+          "float"
+        ]
+      },
+      "Result": {
+        "score": [
+          1,
+          "uint32[]"
+        ],
+        "reason": [
+          2,
+          "string"
+        ]
+      }
+    }
   }
 }
