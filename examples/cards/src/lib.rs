@@ -17,7 +17,7 @@ struct Rules {
     round: u32,
 }
 impl Rules {
-    fn new(_: usize, mut rng: Rng) -> Self {
+    fn new(_: usize, mut rng: Rng, _: usize) -> Self {
         let mut deck: Vec<u8> = (1..=10).collect();
         rng.shuffle(&mut deck);
         let other = deck.split_off(5);

@@ -1,3 +1,4 @@
+import { fleetUI } from "./fleet.js";
 import { game, title } from "./game.js";
 const sdk = window.DickGames,
   mp = sdk?.multiplayer;
@@ -16,7 +17,7 @@ const [art, hint] = {
   ],
   battleship: [
     "⚓≈",
-    "Найдите три корабля соперника быстрее него. Каждый занимает одну клетку. Ходы чередуются.",
+    "Расставьте шесть кораблей и потопите флот соперника. После попадания вы ходите ещё раз.",
   ],
   cards: [
     "7♦",
@@ -33,6 +34,7 @@ $("brand").textContent = game === "quiz" ? "2–8 игроков" : "Два иг
 $("hint").textContent = hint;
 for (const c of art) element("b", c, $("art"));
 const status = (text) => ($("status").textContent = text);
+let firstSeat, drawFleet;
 let connection,
   member,
   code,
@@ -62,6 +64,9 @@ async function lobby(action) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       game,
+      firstSeat: ["quick", "create", "bot"].includes(action)
+        ? firstSeat
+        : undefined,
       action,
       member,
       code,
@@ -132,6 +137,24 @@ function menu() {
   if (mp) return portal();
   reset();
   status("С кем сыграем?");
+  if (["tic-tac-toe", "battleship"].includes(game)) {
+    const label = element(
+      "label",
+      game === "tic-tac-toe" ? "Мой знак " : "Мой ход ",
+    );
+    const select = element("select", "", label);
+    const choices =
+      game === "tic-tac-toe"
+        ? ["Крестики ×", "Нолики ○"]
+        : ["Первый", "Второй"];
+    ["Любой", ...choices].forEach(
+      (text, i) =>
+        (element("option", text, select).value = i ? String(i - 1) : ""),
+    );
+    select.value = firstSeat ?? "";
+    select.onchange = () =>
+      (firstSeat = select.value === "" ? undefined : Number(select.value));
+  }
   button("Играть с компьютером", () => join("bot"), false, table, "primary");
   if (game === "quiz") {
     const label = element("label", "Игроков в комнате ");
@@ -180,7 +203,7 @@ function render(v) {
   const who = watching
     ? "Наблюдение"
     : game === "tic-tac-toe"
-      ? "Ваш знак " + ["×", "○"][v.seat]
+      ? "Ваш знак " + (v.seat === v.firstSeat ? "×" : "○")
       : v.botSeat != null
         ? "С компьютером"
         : "Игрок " + (v.seat + 1);
@@ -197,59 +220,27 @@ function render(v) {
               : "Ход соперника"
           : "Раунд " + (v.round + 1) + " из 5"),
   );
+  table.classList.toggle("placing", !!v.placing);
   const focus = document.activeElement?.ariaLabel;
   table.replaceChildren();
   table.dataset.round = v.round;
   if (v.score) score(v.score);
-  function grid(cells, width, labels, canPlay, heading) {
-    const parent = heading ? element("div", "", table, "sea") : table;
-    if (heading) element("p", heading, parent);
-    const g = element("section", "", parent);
-    g.style.setProperty("--columns", width);
-    cells.forEach((cell, i) => {
-      const label = labels(cell, i),
-        b = button(
-          label,
-          () => choose(i),
-          !active || !canPlay || cell !== 0,
-          g,
-        );
-      b.dataset.mark = cell;
-      b.ariaLabel =
-        "Клетка " +
-        (i + 1) +
-        " " +
-        {
-          "": "свободна",
-          "×": width === 3 ? "крестик" : "попадание",
-          "○": "нолик",
-          "≈": "мимо",
-          "◆": "корабль",
-          "·": "не проверена",
-        }[label];
+  if (game === "tic-tac-toe") {
+    const grid = element("section", "");
+    grid.style.setProperty("--columns", 3);
+    v.board.forEach((mark, i) => {
+      const cell = button(
+        ["", "×", "○"][mark],
+        () => choose(i),
+        !active || !mine || mark !== 0,
+        grid,
+      );
+      cell.dataset.mark = mark;
+      cell.ariaLabel =
+        "Клетка " + (i + 1) + " · " + ["свободна", "крестик", "нолик"][mark];
     });
   }
-  if (game === "tic-tac-toe") grid(v.board, 3, (c) => ["", "×", "○"][c], mine);
-  if (game === "battleship") {
-    grid(
-      v.target,
-      4,
-      (c) => ["·", "≈", "×"][c],
-      mine,
-      watching ? "Флот второго игрока" : "Поле соперника",
-    );
-    grid(
-      v.home,
-      4,
-      (c, i) => (c === 2 ? "×" : v.fleet?.includes(i) ? "◆" : c ? "≈" : "·"),
-      false,
-      watching ? "Флот первого игрока" : "Ваш флот",
-    );
-    element(
-      "small",
-      "× попадание   ·   ≈ мимо" + (watching ? "" : "   ·   ◆ корабль"),
-    );
-  }
+  if (game === "battleship") drawFleet(v);
   if (game === "cards") {
     if (v.last[0] != null)
       element(
@@ -373,6 +364,15 @@ function finish(result) {
   }
 }
 function start(context) {
+  drawFleet = fleetUI({
+    table,
+    button,
+    element,
+    status,
+    redraw: render,
+    send: (payload) =>
+      connection.sendInput({ round: latest.round, ...payload }),
+  });
   watching = !!context?.spectator;
   ended = false;
   latest = undefined;

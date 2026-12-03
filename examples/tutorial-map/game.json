@@ -15,6 +15,42 @@
     "maps": {
       "harbor": "maps/harbor.json",
       "garden": "maps/garden.json"
+    },
+    "wireSchema": {
+      "Input": {
+        "type": [1, "string"],
+        "direction": [2, "string"]
+      },
+      "View": {
+        "phase": [3, "string"],
+        "online": [5, "bool[]"],
+        "position": [7, "uint32[]"],
+        "visited": [8, "uint32[][]"],
+        "signal": [9, "string"],
+        "turn": [10, "uint32"],
+        "moves": [11, "uint32"],
+        "winner": [12, "uint32?"],
+        "reason": [13, "string?"]
+      },
+      "Result": {
+        "reason": [1, "string?"],
+        "seat": [2, "uint32"],
+        "winner": [3, "uint32?"],
+        "moves": [4, "uint32"]
+      },
+      "Map": {
+        "title": [1, "string"],
+        "width": [2, "uint32"],
+        "height": [3, "uint32"],
+        "walls": [4, "uint32[][]"]
+      },
+      "Round": {
+        "map": [1, "Map"],
+        "seat": [2, "uint32"],
+        "matchId": [3, "string"],
+        "type": [4, "string"],
+        "spectator": [5, "bool"]
+      }
     }
   }
 }

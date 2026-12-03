@@ -13,12 +13,18 @@ struct Rules {
     board: [u8; 9],
     turn: Turns,
     moves: u32,
+    first: usize,
 }
 impl Rules {
-    fn new(_: usize, _: Rng) -> Self {
+    fn new(_: usize, _: Rng, first: usize) -> Self {
+        let mut turn = Turns::new(2);
+        if first == 1 {
+            turn.next();
+        }
         Self {
             board: [0; 9],
-            turn: Turns::new(2),
+            turn,
+            first,
             moves: 0,
         }
     }
@@ -33,7 +39,7 @@ impl Rules {
         if self.turn.current() != i as u32 || self.board.get(c) != Some(&0) {
             return None;
         }
-        self.board[c] = i as u8 + 1;
+        self.board[c] = if i == self.first { 1 } else { 2 };
         self.moves += 1;
         let won = LINES
             .iter()
@@ -48,7 +54,7 @@ impl Rules {
         }
     }
     fn project(&self, _: usize, _: u64) -> Value {
-        json!({"board":self.board,"turn":self.turn.current()})
+        json!({"board":self.board,"turn":self.turn.current(),"firstSeat":self.first})
     }
 }
 #[test]
@@ -89,7 +95,7 @@ fn bot_choice(v: &Value, _: &mut Rng) -> Option<usize> {
     }
     let board = v["board"].as_array()?;
     // Win first, then block, then prefer center and corners.
-    for mark in [2, 1] {
+    for mark in if v["firstSeat"] == 1 { [1, 2] } else { [2, 1] } {
         for line in LINES {
             if line.iter().filter(|&&i| board[i] == mark).count() == 2 {
                 if let Some(i) = line.into_iter().find(|&i| board[i] == 0) {
@@ -101,4 +107,14 @@ fn bot_choice(v: &Value, _: &mut Rng) -> Option<usize> {
     [4, 0, 2, 6, 8, 1, 3, 5, 7]
         .into_iter()
         .find(|&i| board[i] == 0)
+}
+
+#[test]
+fn second_seat_owns_crosses() {
+    let mut r = Rules::new(2, Rng::new(1), 1);
+    r.choose(0, 0, 0);
+    assert_eq!(r.board[0], 0);
+    r.choose(1, 0, 0);
+    r.choose(0, 1, 0);
+    assert_eq!(&r.board[..2], &[1, 2]);
 }

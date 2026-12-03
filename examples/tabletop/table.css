@@ -185,12 +185,6 @@ section button {
 section button[data-mark="2"] {
   color: var(--second);
 }
-[data-game="battleship"] section {
-  width: min(100%, 36svh, 300px);
-}
-[data-game="battleship"] section button {
-  font-size: clamp(19px, 4vmin, 35px);
-}
 .sea {
   flex: 1 1 245px;
   display: grid;
@@ -319,20 +313,7 @@ section button {
   background: #783332;
   color: #ffcc88;
 }
-@media (max-width: 527px) {
-  .sea p {
-    margin: 3px auto 6px;
-  }
-  [data-game="battleship"] .sea + .sea section {
-    width: min(24svh, 185px);
-    gap: 3px;
-    padding: 5px;
-  }
-  .sea + .sea button {
-    border-radius: 7px;
-    font-size: 17px;
-  }
-}
+
 @media (min-height: 740px) {
   .playing h1 {
     margin: clamp(18px, 5vh, 60px) auto 16px;
@@ -345,4 +326,100 @@ section button {
 /* The portal floats its back button over the upper left corner. */
 body.portal header {
   padding-left: 48px;
+}
+.fleet-actions,
+.legend {
+  display: flex;
+  width: 100%;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 14px;
+}
+.legend svg {
+  width: 20px;
+}
+[data-game="battleship"] main {
+  max-width: 880px;
+}
+[data-game="battleship"] .sea {
+  flex: 1 1 350px;
+  min-width: 0;
+}
+[data-game="battleship"] .sea section {
+  width: min(100%, 420px);
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  padding: 5px;
+  gap: 2px;
+  border-radius: 12px;
+}
+[data-game="battleship"] .sea section button {
+  position: relative;
+  border-radius: 4px;
+  box-shadow: none;
+  min-width: 0;
+  overflow: visible;
+}
+[data-game="battleship"] section button svg {
+  position: absolute;
+  inset: 8%;
+  width: 84%;
+  height: 84%;
+  z-index: 1;
+}
+[data-game="battleship"] [data-mark="2"] {
+  color: #ffbf54;
+}
+[data-game="battleship"] [data-mark="3"] {
+  color: #ff7769;
+}
+[data-game="battleship"] section button[data-mark="3"] {
+  background: #452431;
+}
+.hull {
+  position: absolute;
+  inset: 19% -7%;
+  background: linear-gradient(#f4faf3, #9fc3cd 48%, #668fb0 52%, #417295);
+  border-block: 1px solid #d8f2fa;
+}
+.hull:after {
+  content: "";
+  position: absolute;
+  inset: 27% 34%;
+  background: #193957;
+  border-radius: 50%;
+}
+.hull.bow {
+  left: 8%;
+  border-radius: 70% 0 0 70%;
+}
+.hull.stern {
+  right: 8%;
+  border-radius: 0 25% 25% 0;
+}
+.hull.solo {
+  inset: 20% 8%;
+  border-radius: 65% 25% 25% 65%;
+}
+.hull.vertical {
+  transform: rotate(90deg);
+}
+[data-game="battleship"] .playing h1 {
+  margin: 6px auto;
+}
+[data-game="battleship"] .playing #status {
+  margin: 6px auto;
+}
+@media (max-width: 740px) {
+  [data-game="battleship"] #table:not(.placing) .home section {
+    width: min(68vw, 240px);
+  }
+  [data-game="battleship"] .sea p {
+    margin: 3px auto;
+  }
 }

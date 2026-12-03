@@ -1,4 +1,8 @@
-import { encodeFrame, decodeFrame } from "../../sdk/browser/match-v1.js";
+import {
+  WireCodec,
+  PROTOBUF,
+  JSON_PROTOCOL,
+} from "../../sdk/browser/match-v1.js";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { spawn } from "node:child_process";
@@ -15,7 +19,7 @@ assert(
 assert([0, 4].includes(releases.length));
 const browser = await chromium.launch({ channel: "chrome" });
 const errors = [];
-const binary = "arena.protobuf.v1";
+const binary = PROTOBUF;
 let child, socket;
 async function page(index) {
   const p = await browser.newPage({ viewport: { width: 390, height: 844 } });
@@ -46,9 +50,10 @@ async function page(index) {
 async function watch(index, code) {
   if (!process.env.ARENA_WATCH) return;
   const viewer = await page(index);
+  const codec = new WireCodec();
   viewer.on("websocket", (ws) =>
     ws.on("framereceived", ({ payload }) => {
-      const frame = decodeFrame(payload);
+      const frame = codec.decode(payload);
       if (frame.type !== "state") return;
       if (
         !frame.view.spectator ||
@@ -75,6 +80,19 @@ async function lobby(data) {
   return r.json();
 }
 try {
+  // Queue isolation is only safe on the disposable local fixture.
+  if (
+    releases.length &&
+    ["localhost", "127.0.0.1"].includes(new URL(origin).hostname)
+  ) {
+    const first = await lobby({ action: "quick", firstSeat: 1 });
+    const same = await lobby({ action: "quick", firstSeat: 1 });
+    assert.notEqual(first.code, same.code);
+    const other = await lobby({ action: "quick", firstSeat: 0 });
+    assert.equal(other.code, first.code);
+    assert.equal(other.status, "matched");
+    await lobby({ action: "cancel", code: same.code, member: same.member });
+  }
   for (const legacy of [false, true]) {
     const p = await page(0);
     const room = await lobby({ action: "create" });
@@ -88,23 +106,26 @@ try {
       if (!launch) await new Promise((r) => setTimeout(r, 100));
     }
     assert(launch);
-    socket = new WebSocket(launch.wsUrl, legacy ? [] : [binary]);
+    const codec = new WireCodec();
+    socket = new WebSocket(
+      launch.wsUrl,
+      legacy ? [JSON_PROTOCOL] : [binary, JSON_PROTOCOL],
+    );
     socket.binaryType = "arraybuffer";
     child = spawn(engine, [], { stdio: ["pipe", "pipe", "inherit"] });
     const done = new Promise((resolve) => child.once("exit", resolve));
     socket.onopen = () => {
-      assert.equal(socket.protocol, legacy ? "" : binary);
+      assert.equal(socket.protocol, legacy ? JSON_PROTOCOL : binary);
       child.stdin.write(JSON.stringify(launch) + "\n");
     };
-    socket.onmessage = (e) =>
-      child.stdin.write(
-        (legacy
-          ? e.data
-          : JSON.stringify(decodeFrame(new Uint8Array(e.data)))) + "\n",
-      );
+    socket.onmessage = (e) => {
+      const message = legacy ? JSON.parse(e.data) : codec.decode(e.data);
+      if (message.type !== "schema")
+        child.stdin.write(JSON.stringify(message) + "\n");
+    };
     socket.onclose = () => child.stdin.end();
     createInterface({ input: child.stdout }).on("line", (frame) =>
-      socket.send(legacy ? frame : encodeFrame(JSON.parse(frame))),
+      socket.send(legacy ? frame : codec.encode(JSON.parse(frame))),
     );
     const observer = legacy ? undefined : await watch(0, room.code);
     // Wait for the authoritative opening mark before each response. A second
@@ -132,6 +153,7 @@ try {
   }
   for (const i of [1, 2, 3]) {
     const pages = await Promise.all([page(i), page(i)]);
+    if (i === 1) await pages[0].locator("select").selectOption("1");
     await pages[0].getByText("Создать комнату").click();
     const label = pages[0]
       .locator("#status")
@@ -140,6 +162,19 @@ try {
     const code = (await label.textContent()).split(" · ").at(-1);
     await pages[1].locator("input").fill(code);
     await pages[1].getByText("Войти", { exact: true }).click();
+    let viewer;
+    if (i === 1) {
+      const [a] = pages;
+      await a.getByText("Вручную", { exact: true }).click();
+      viewer = await watch(i, code);
+      await a.getByText("Повернуть").click();
+      for (const cell of [0, 2, 4, 6])
+        await a.locator("section button").nth(cell).click();
+      await a.getByText("Повернуть").click();
+      for (const cell of [40, 45])
+        await a.locator("section button").nth(cell).click();
+      await Promise.all(pages.map((q) => q.getByText("Флот готов").click()));
+    }
     await Promise.all(
       pages.map((q) =>
         q
@@ -148,42 +183,31 @@ try {
           .waitFor(),
       ),
     );
-    const viewer = await watch(i, code);
-    // Never reuse a previous round's enabled button. Wait for the next
-    // authoritative render or the terminal menu on each participating seat.
-    for (let step = 0; step < (i === 1 ? 32 : 5); step++) {
-      const actors = i === 1 ? [pages[step % 2]] : pages;
-      const finished = await Promise.all(
-        actors.map(async (q) => {
-          await q.waitForFunction(
-            ({ fleet, step }) => {
-              if (
-                [...document.querySelectorAll("#table button")].some(
-                  (b) => b.textContent === "Новая игра",
-                )
-              )
-                return true;
-              if (!document.querySelector("#table button:enabled"))
-                return false;
-              if (!fleet)
-                return document
-                  .querySelector("#status")
-                  .textContent.includes("Раунд " + (step + 1) + " из 5");
-              return (
-                [...document.querySelectorAll("section button")].filter((b) =>
-                  ["≈", "×"].includes(b.textContent),
-                ).length === step
-              );
-            },
-            { fleet: i === 1, step },
-            { timeout: 30000 },
+    viewer ??= await watch(i, code);
+    if (i === 1) {
+      // The room creator requested the second turn. The guest hits every
+      // manually placed ship and must retain the turn until the final hit.
+      const board = pages[1].locator("section").first();
+      for (const cell of [
+        0, 8, 16, 24, 2, 10, 18, 4, 12, 20, 6, 14, 40, 41, 45,
+      ]) {
+        await board.locator("button").nth(cell).click();
+        if (cell !== 45)
+          await pages[1].waitForFunction(
+            (i) => document.querySelectorAll("section button")[i]?.disabled,
+            cell,
           );
-          if (await q.getByText("Новая игра").count()) return true;
-          await q.locator("#table button:enabled").first().click();
-          return false;
-        }),
-      );
-      if (finished.some(Boolean)) break;
+      }
+    } else {
+      for (let step = 0; step < 5; step++)
+        await Promise.all(
+          pages.map(async (q) => {
+            await q
+              .locator('#table[data-round="' + step + '"] button:enabled')
+              .first()
+              .click();
+          }),
+        );
     }
     for (const q of pages) {
       await q.getByText("Новая игра").waitFor();
@@ -198,9 +222,22 @@ try {
     for (const i of games.keys()) {
       const q = await page(i);
       await q.setViewportSize({ width: 320, height: 640 });
+      if (i < 2) await q.locator("select").selectOption("1");
       await q.getByText("Играть с компьютером").click();
+      if (i === 0)
+        await q.locator("#status").filter({ hasText: "Ваш знак ○" }).waitFor();
+      if (i === 1) {
+        await q.getByText("Флот готов").waitFor();
+        if (process.env.ARENA_SHOTS)
+          await q.screenshot({
+            path: process.env.ARENA_SHOTS + "/placement.png",
+            fullPage: true,
+          });
+        await q.getByText("Флот готов").click();
+        await q.locator("#table:not(.placing) section").first().waitFor();
+      }
       let previous = null;
-      for (let step = 0; step < 20; step++) {
+      for (let step = 0; step < 65; step++) {
         await q.waitForFunction(
           (prev) =>
             document.body.innerText.includes("Новая игра") ||

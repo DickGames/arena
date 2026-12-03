@@ -11,9 +11,12 @@ pub(super) struct Request {
     code: Option<String>,
     member: Option<String>,
     seats: Option<u32>,
+    #[serde(rename = "firstSeat")]
+    first_seat: Option<i32>,
 }
 #[derive(FromRow)]
 struct Room {
+    first_seat: Option<i32>,
     code: String,
     seats: i32,
     members: Vec<String>,
@@ -49,6 +52,7 @@ async fn new_room(
     game: &str,
     seats: i32,
     quick: bool,
+    first: Option<i32>,
 ) -> Result<Room, Api> {
     let limit = std::env::var("DG_LOBBY_MAX_ROOMS")
         .ok()
@@ -64,12 +68,13 @@ async fn new_room(
     }
     let code = Uuid::new_v4().simple().to_string()[..10].to_uppercase();
     sqlx::query_as(
-        "INSERT INTO dg_match.lobbies(code,game,seats,quick) VALUES($1,$2,$3,$4) RETURNING *",
+        "INSERT INTO dg_match.lobbies(code,game,seats,quick,first_seat) VALUES($1,$2,$3,$4,$5) RETURNING *",
     )
     .bind(code)
     .bind(game)
     .bind(seats)
     .bind(quick)
+    .bind(first)
     .fetch_one(&mut **tx)
     .await
     .map_err(db_error)
@@ -136,6 +141,11 @@ pub(super) async fn handle(
     } else {
         0
     };
+    if let Some(first) = q.first_seat {
+        if !(0..=1).contains(&first) || seats != 2 || external {
+            return Err(bad("invalid_first_seat"));
+        }
+    }
     let mut tx = s.0.pool.begin().await.map_err(db_error)?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1),301)")
         .bind(&q.game)
@@ -151,13 +161,24 @@ pub(super) async fn handle(
     let mut r = if matches!(q.action.as_str(), "quick" | "bot" | "create") {
         let quick = q.action == "quick";
         let found = if quick {
-            sqlx::query_as("SELECT * FROM dg_match.lobbies WHERE game=$1 AND seats=$2 AND quick AND match_id IS NULL ORDER BY created_at LIMIT 1 FOR UPDATE").bind(&q.game).bind(seats as i32).fetch_optional(&mut *tx).await.map_err(db_error)?
+            sqlx::query_as(
+                "SELECT * FROM dg_match.lobbies
+                 WHERE game=$1 AND seats=$2 AND quick AND match_id IS NULL
+                   AND ($3::integer IS NULL OR first_seat IS NULL OR first_seat<>$3)
+                 ORDER BY created_at LIMIT 1 FOR UPDATE",
+            )
+            .bind(&q.game)
+            .bind(seats as i32)
+            .bind(q.first_seat)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_error)?
         } else {
             None
         };
         match found {
             Some(r) => r,
-            None => new_room(&mut tx, &q.game, seats as i32, quick).await?,
+            None => new_room(&mut tx, &q.game, seats as i32, quick, q.first_seat).await?,
         }
     } else {
         room(&mut tx, &q.game, &code).await?
@@ -201,7 +222,11 @@ pub(super) async fn handle(
             r = if let Some(next) = next {
                 next
             } else {
-                let next = new_room(&mut tx, &q.game, r.seats, false).await?;
+                // The rematch requester becomes the new room owner. Preserve who starts.
+                let first = r
+                    .first_seat
+                    .map(|i| if r.members[0] == key { i } else { 1 - i });
+                let next = new_room(&mut tx, &q.game, r.seats, false, first).await?;
                 sqlx::query("UPDATE dg_match.lobbies SET successor=$2 WHERE code=$1")
                     .bind(&r.code)
                     .bind(&next.code)
@@ -216,6 +241,17 @@ pub(super) async fn handle(
     if !watching && !r.members.contains(&key) {
         if r.match_id.is_some() {
             return Err(Api(StatusCode::CONFLICT, "room_full"));
+        }
+        // A joining quick-match player expresses the preference relative to
+        // themselves. Persist it relative to the owner for retries and rematches.
+        if r.first_seat.is_none() && !r.members.is_empty() && q.first_seat.is_some() {
+            r.first_seat = q.first_seat.map(|i| 1 - i);
+            sqlx::query("UPDATE dg_match.lobbies SET first_seat=$2 WHERE code=$1")
+                .bind(&r.code)
+                .bind(r.first_seat)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?;
         }
         r.members.push(key.clone());
         if bot {
@@ -260,6 +296,13 @@ pub(super) async fn handle(
             "x-admin-token",
             s.0.admin_key.parse().map_err(|_| bad("invalid_config"))?,
         );
+        let mut config = json!({});
+        if r.members.iter().any(|k| k == "bot") {
+            config["botSeat"] = json!(1);
+        }
+        if let Some(first) = r.first_seat {
+            config["firstSeat"] = json!(first);
+        }
         let Json(mut context) = create(
             State(s.clone()),
             Path(id),
@@ -269,11 +312,7 @@ pub(super) async fn handle(
                 seats: r.seats as u32,
                 map_id: None,
                 ranked: false,
-                config: if r.members.iter().any(|k| k == "bot") {
-                    json!({"botSeat":1})
-                } else {
-                    json!({})
-                },
+                config,
             }),
         )
         .await?;

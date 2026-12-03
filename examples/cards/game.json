@@ -12,6 +12,35 @@
     "tickHz": 0,
     "snapshotHz": 0,
     "minSeats": 2,
-    "maxSeats": 2
+    "maxSeats": 2,
+    "wireSchema": {
+      "Input": {
+        "choice": [1, "uint32"],
+        "round": [2, "uint32"]
+      },
+      "View": {
+        "phase": [1, "string"],
+        "online": [2, "bool[]"],
+        "round": [3, "uint32"],
+        "result": [4, "Result?"],
+        "hand": [8, "uint32[]"],
+        "picked": [9, "uint32?"],
+        "otherReady": [10, "bool"],
+        "last": [11, "uint32?[]"],
+        "score": [12, "uint32[]"]
+      },
+      "Result": {
+        "reason": [1, "string?"],
+        "seat": [2, "uint32"],
+        "winner": [3, "uint32?"],
+        "score": [4, "uint32[]"],
+        "last": [5, "uint32?[]"]
+      },
+      "Round": {
+        "seat": [1, "uint32"],
+        "botSeat": [2, "uint32?"],
+        "spectator": [3, "bool"]
+      }
+    }
   }
 }

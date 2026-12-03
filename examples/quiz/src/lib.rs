@@ -133,7 +133,7 @@ struct Rules {
     last: Option<usize>,
 }
 impl Rules {
-    fn new(n: usize, mut rng: Rng) -> Self {
+    fn new(n: usize, mut rng: Rng, _: usize) -> Self {
         let mut pool: Vec<_> = (0..QUESTIONS.len()).collect();
         rng.shuffle(&mut pool);
         let order = core::array::from_fn(|i| pool[i]);

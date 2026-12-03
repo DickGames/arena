@@ -2,6 +2,16 @@ use super::*;
 use alloc::vec;
 use dg_match_sdk::{decode, encode, Game, RulesResult};
 
+// Games with richer commands can override this scalar-choice adapter.
+#[allow(dead_code)]
+trait ScalarCommand {
+    fn command(&mut self, i: usize, c: usize, now: u64, _: &Value) -> Option<Value>;
+}
+impl ScalarCommand for Rules {
+    fn command(&mut self, i: usize, c: usize, now: u64, _: &Value) -> Option<Value> {
+        self.choose(i, c, now)
+    }
+}
 #[derive(Serialize, Deserialize)]
 pub struct Session {
     rules: Rules,
@@ -25,9 +35,15 @@ impl Game for Session {
             )),
             _ => return Err("expected bot in second seat".into()),
         };
+        let first = match &config["config"]["firstSeat"] {
+            Value::Null => 0,
+            n if n == 0 => 0,
+            n if n == 1 => 1,
+            _ => return Err("invalid starting seat".into()),
+        };
         Ok(Self {
             bot,
-            rules: Rules::new(n, Rng::new(config["seed"].as_u64().unwrap_or(1))),
+            rules: Rules::new(n, Rng::new(config["seed"].as_u64().unwrap_or(1)), first),
             online: vec![false; n],
             started: false,
             result: None,
@@ -75,7 +91,7 @@ impl Game for Session {
                     }
                     if let Some(choice) = p["choice"].as_u64().and_then(|v| usize::try_from(v).ok())
                     {
-                        self.result = self.rules.choose(i, choice, now);
+                        self.result = self.rules.command(i, choice, now, p);
                     }
                 }
                 _ => {}
@@ -84,7 +100,7 @@ impl Game for Session {
         if let Some(rng) = &mut self.bot {
             // One reply can resolve a simultaneous round. Commit the next
             // blind choice before revealing the new round to the human.
-            for _ in 0..2 {
+            for _ in 0..128 {
                 if !self.started || self.result.is_some() || !self.online[1] {
                     break;
                 }
@@ -92,7 +108,11 @@ impl Game for Session {
                 let Some(choice) = bot_choice(&view, rng) else {
                     break;
                 };
+                let before = self.rules.round();
                 self.result = self.rules.choose(1, choice, now);
+                if self.result.is_none() && before == self.rules.round() {
+                    break;
+                }
             }
         }
         Ok(self.result.clone())
@@ -118,8 +138,24 @@ impl Game for Session {
             // Explicit allowlist. New fields in a private projection stay private.
             let mut public = json!({"spectator":true});
             for key in [
-                "phase", "online", "round", "turn", "board", "home", "target", "score", "last",
-                "prompt", "choices", "seconds", "answer", "result",
+                "phase",
+                "online",
+                "round",
+                "turn",
+                "board",
+                "home",
+                "target",
+                "score",
+                "last",
+                "firstSeat",
+                "placing",
+                "ready",
+                "lengths",
+                "prompt",
+                "choices",
+                "seconds",
+                "answer",
+                "result",
             ] {
                 if let Some(value) = v.get(key) {
                     public[key] = value.clone()
@@ -203,9 +239,14 @@ fn bot_finishes_with_only_human_commands_across_restore() {
         )
         .unwrap();
         assert_eq!(s.view(0).unwrap()["botSeat"], 1);
-        for _ in 0..20 {
+        for _ in 0..70 {
             let before = s.rules.round();
-            for choice in 0..16 {
+            let start = if s.rules.project(0, 0)["placing"] == true {
+                64
+            } else {
+                0
+            };
+            for choice in start..=64 {
                 s.play(0, choice);
                 if s.result.is_some() || s.rules.round() != before {
                     break;

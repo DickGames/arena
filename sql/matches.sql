@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS dg_match.lobbies (
  successor text, created_at timestamptz NOT NULL DEFAULT now(),
  expires_at timestamptz NOT NULL DEFAULT now()+interval '10 minutes'
 );
+ALTER TABLE dg_match.lobbies ADD COLUMN IF NOT EXISTS first_seat integer CHECK(first_seat IN (0,1));
 CREATE INDEX IF NOT EXISTS lobby_queue ON dg_match.lobbies(game,seats,created_at) WHERE quick AND match_id IS NULL;
 CREATE INDEX IF NOT EXISTS lobby_expiry ON dg_match.lobbies(expires_at);
 CREATE TABLE IF NOT EXISTS dg_match.lobby_matches(match_id uuid PRIMARY KEY);
