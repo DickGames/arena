@@ -27,6 +27,28 @@ async function page(index) {
   );
   return p;
 }
+async function watch(index, code) {
+  if (!process.env.ARENA_WATCH) return;
+  const viewer = await page(index);
+  viewer.on("websocket", (ws) =>
+    ws.on("framereceived", ({ payload }) => {
+      const frame = JSON.parse(payload.toString());
+      if (frame.type !== "state") return;
+      if (
+        !frame.view.spectator ||
+        ["seat", "fleet", "hand", "picked", "otherReady", "answers"].some(
+          (key) => key in frame.view,
+        )
+      )
+        errors.push("unexpected spectator projection");
+    }),
+  );
+  await viewer.locator("input").fill(code);
+  await viewer.getByText("Watch", { exact: true }).click();
+  await viewer.locator("#status").filter({ hasText: "Watching" }).waitFor();
+  assert.equal(await viewer.locator("#table button:enabled").count(), 0);
+  return viewer;
+}
 async function lobby(data) {
   const r = await fetch(origin + "/lobby", {
     method: "POST",
@@ -58,10 +80,12 @@ try {
   createInterface({ input: child.stdout }).on("line", (frame) =>
     socket.send(frame),
   );
+  const observer = await watch(0, room.code);
   for (const i of [3, 4]) await p.locator("section button").nth(i).click();
   await p.getByText("Winner · Player 1").waitFor();
   assert.equal(await done, 0);
   socket.close();
+  await observer?.close();
   await p.close();
   console.log("Engine and browser completed tic-tac-toe");
   for (const i of [1, 2, 3]) {
@@ -82,6 +106,7 @@ try {
           .waitFor(),
       ),
     );
+    const viewer = await watch(i, code);
     for (let n = 0; n < 90; n++) {
       if (await pages[0].getByText("New table").count()) break;
       for (const q of pages) {
@@ -95,6 +120,7 @@ try {
       await q.getByText("New table").waitFor();
       await q.close();
     }
+    await viewer?.close();
     console.log(
       ["", "battleship", "cards", "quiz"][i] + " completed in Chrome",
     );

@@ -24,3 +24,5 @@ node "$ARENA/examples/tabletop/acceptance.mjs" http://127.0.0.1:56103 "$ENGINE/t
 Omit hashes when the deployment provides /examples/<slug>/ aliases. The test creates private matches. A Rust Engine seat plays a browser seat to a verified win. Two independent Chrome contexts complete the other three games.
 
 For read-only observers add the four slugs to DG_LOBBY_SPECTATORS. Choose Watch with the active room code. Rules project an explicit allowlist of public fields. Hidden fleets, hands and unscored choices remain private.
+
+Set ARENA_WATCH=1 to add a third browser observer and assert public projections. CI runs scripts/check-tabletop.sh against a disposable PostgreSQL database.
