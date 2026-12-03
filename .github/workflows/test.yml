@@ -36,3 +36,21 @@ jobs:
           ref: 24160ca509d5fcf9767c22495a891bc890f5e9d1
           path: engine
       - run: scripts/check-engine.sh engine
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: conformance
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image="ghcr.io/dickgames/arena:$GITHUB_REF_NAME"
+          docker build -f deploy/Dockerfile -t "$image" .
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$image"
+          git archive --prefix=arena/ -o arena.tar.gz HEAD
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes arena.tar.gz
