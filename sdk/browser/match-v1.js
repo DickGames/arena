@@ -1,5 +1,5 @@
 /** Browser / WKWebView SDK for a pinned multiplayer release. */
-export function connectMatch({ context: initial, refreshContext, onContext, onState, onFinished, onStatus = () => {} }) {
+export function connectMatch({ context: initial, refreshContext, onContext, onReaction, onSignal, onState, onFinished, onStatus = () => {} }) {
   const query = new URLSearchParams(initial ? "" : location.search);
   const origin = query.get("host");
   const native =
@@ -59,6 +59,8 @@ export function connectMatch({ context: initial, refreshContext, onContext, onSt
         return;
       }
       if (socket !== ws || message.matchId !== context.matchId) return;
+      if (message.type === "signal") return onSignal?.(message);
+      if (message.type === "reaction") return onReaction?.(message);
       if (message.type === "finished") {
         finish(message.result ?? message, message);
         return;
@@ -146,7 +148,16 @@ export function connectMatch({ context: initial, refreshContext, onContext, onSt
   }
   globalThis.addEventListener?.("pagehide", dispose, { once: true });
   return {
+    signal(signal,teamOnly=false) {
+      if (!synced || disposed || ended || context.spectator) return false;
+      send({type:"signal",signal,teamOnly});return true;
+    },
+    react(emoji,teamOnly=false) {
+      if (!synced || disposed || ended || context.spectator) return false;
+      send({type:"reaction",emoji,teamOnly});return true;
+    },
     sendInput(payload) {
+      if (context?.spectator) return false;
       if (!synced || disposed || ended || pending.size >= 32) return false;
       const seq = next++;
       pending.set(seq, payload);

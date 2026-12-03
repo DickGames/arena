@@ -105,6 +105,8 @@ pub struct Beacon {
     winner: Option<usize>,
     reason: Option<String>,
     moves: u32,
+    #[serde(default)]
+    pass_at: Option<u64>,
 }
 impl Beacon {
     fn end(&mut self, reason: &str, winner: Option<usize>) {
@@ -184,9 +186,10 @@ impl Game for Beacon {
             winner: None,
             reason: None,
             moves: 0,
+            pass_at: None,
         })
     }
-    fn advance(&mut self, _now: u64, _dt: u32, events: &[Value]) -> RulesResult<Option<Value>> {
+    fn advance(&mut self, now: u64, _dt: u32, events: &[Value]) -> RulesResult<Option<Value>> {
         let done = self.phase == Phase::Finished;
         for event in events {
             let seat = event["seat"]
@@ -202,7 +205,25 @@ impl Game for Beacon {
                         }
                     }
                 }
-                (Some("input"), Some(i)) => self.step(i, &event["payload"]),
+                (Some("input"), Some(i))
+                    if self.phase == Phase::Live
+                        && i == self.turn
+                        && event["payload"]["type"] == "passAfter" =>
+                {
+                    self.pass_at = Some(now.saturating_add(250))
+                }
+                (Some("timer"), _) if self.pass_at.is_some_and(|at| now >= at) => {
+                    self.turn = 1 - self.turn;
+                    self.pass_at = None;
+                    return Ok(Some(dg_match_sdk::mechanics::schedule(false, None)));
+                }
+                (Some("input"), Some(i)) => {
+                    let old = self.turn;
+                    self.step(i, &event["payload"]);
+                    if self.turn != old {
+                        self.pass_at = None;
+                    }
+                }
                 (Some("leave"), Some(_)) => self.end("left", None),
                 (Some("abandon"), _) => self.end("abandoned", None),
                 _ => {}
@@ -211,7 +232,8 @@ impl Game for Beacon {
         Ok(if !done && self.phase == Phase::Finished {
             Some(json!({"winner":self.winner,"moves":self.moves,"reason":self.reason}))
         } else {
-            None
+            self.pass_at
+                .map(|at| dg_match_sdk::mechanics::schedule(false, Some(at)))
         })
     }
     fn view(&self, seat: u32) -> RulesResult<Value> {
@@ -229,7 +251,7 @@ impl Game for Beacon {
             "far"
         };
         Ok(
-            json!({"type":"map-view","matchId":self.id,"phase":self.phase,"seat":seat,"online":self.online,
+            json!({"spectatorView":{"turn":self.turn,"moves":self.moves},"type":"map-view","matchId":self.id,"phase":self.phase,"seat":seat,"online":self.online,
             "map":{"title":self.map.title,"width":self.map.width,"height":self.map.height,"walls":self.map.walls},
             "position":here,"visited":self.seen[i],"signal":signal,"turn":self.turn,"moves":self.moves,
             "winner":self.winner,"reason":self.reason}),

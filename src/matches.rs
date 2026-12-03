@@ -138,7 +138,15 @@ pub fn router(s: Service) -> Router {
         .route("/internal/matches/{id}", post(create))
         .route("/internal/matches/{id}/leave", post(leave))
         .route("/internal/stats", get(stats))
-        .route("/lobby", post(lobby::handle))
+        .route(
+            "/lobby",
+            post(lobby::handle).layer(
+                tower_http::cors::CorsLayer::new()
+                    .allow_origin(tower_http::cors::Any)
+                    .allow_methods([axum::http::Method::POST])
+                    .allow_headers([axum::http::header::CONTENT_TYPE]),
+            ),
+        )
         .route("/ws/{id}", get(upgrade))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .with_state(s)
@@ -444,6 +452,15 @@ fn verify(key: &str, token: &str, id: Uuid) -> Option<Ticket> {
 }
 
 enum Command {
+    React {
+        seat: usize,
+        connection: Uuid,
+        event: Value,
+        team_only: bool,
+    },
+    Watch {
+        tx: mpsc::Sender<Frame>,
+    },
     Attach {
         seat: usize,
         peer: Peer,
@@ -532,12 +549,52 @@ async fn connection(s: Service, id: Uuid, mut ws: WebSocket) {
     };
     if row.game_id != claims.game_id
         || row.release_id != claims.release
-        || claims.role >= row.seats as u32
+        || (claims.role != u32::MAX && claims.role >= row.seats as u32)
     {
         close(&mut ws, 4403, "ticket scope mismatch").await;
         return;
     }
     let _connection = s.0.metrics.socket();
+    if claims.role == u32::MAX {
+        if row.terminal.is_some() {
+            if let Some(view) = row
+                .final_views
+                .as_ref()
+                .and_then(|v| v.get(0))
+                .and_then(|v| v.get("spectatorView"))
+            {
+                send(&mut ws, state_message(id, row.tick, 0, view.clone(), false)).await;
+            }
+            send(
+                &mut ws,
+                json!({"type":"finished","matchId":id,"status":row.phase}),
+            )
+            .await;
+            return;
+        }
+        let Ok(worker) = s.worker(id).await else {
+            return;
+        };
+        let (tx, mut rx) = mpsc::channel(12);
+        if worker.try_send(Command::Watch { tx }).is_err() {
+            return;
+        }
+        loop {
+            tokio::select! {
+                incoming=ws.recv()=>match incoming{Some(Ok(Message::Ping(_)|Message::Pong(_)))=>{},_=>break},
+                frame=rx.recv()=>{
+                    let packet=match frame{
+                        Some(Frame::State{tick,view,lease,..}) if lease.as_ref().is_none_or(Lease::is_valid)=>state_message(id,tick,0,view,false),
+                        Some(Frame::Json(packet))=>packet,
+                        Some(Frame::Close(code,reason))=>{close(&mut ws,code,reason).await;break},
+                        _=>break,
+                    };
+                    if !send(&mut ws,packet).await{break}
+                }
+            }
+        }
+        return;
+    }
     let seat = claims.role as usize;
     let legacy = p != Some(2) && row.game_id == "tele-pong";
     if let Some(terminal) = row.terminal.as_ref() {
@@ -570,6 +627,7 @@ async fn connection(s: Service, id: Uuid, mut ws: WebSocket) {
         close(&mut ws, 1013, "owner unavailable").await;
         return;
     }
+    let mut last_reaction = None::<Instant>;
     let mut last_packet = Instant::now();
     let mut allowance = 100.0f32;
     let mut heartbeat = tokio::time::interval(Duration::from_secs(12));
@@ -609,6 +667,17 @@ async fn connection(s: Service, id: Uuid, mut ws: WebSocket) {
                         Command::Input{seat,connection,seq:m["seq"].as_i64(),payload:m["payload"].clone()},
                     Some("move") if legacy && m["y"].as_f64().is_some_and(f64::is_finite) =>
                         Command::Input{seat,connection,seq:None,payload:json!({"type":"move","y":m["y"]})},
+                    Some(kind @ ("reaction"|"signal")) if
+                        (kind=="reaction" && matches!(m["emoji"].as_str(),Some("👍"|"👏"|"❤️"|"😂"|"😮"|"🤝"))) ||
+                        (kind=="signal" && matches!(m["signal"].as_str(),Some("ready"|"help"|"here"|"thanks"|"wait"))) =>{
+                        if last_reaction.is_some_and(|t|t.elapsed()<Duration::from_millis(750)){continue}
+                        last_reaction=Some(Instant::now());
+                        let team_only=m["teamOnly"]==true;
+                        let mut event=json!({"type":kind,"matchId":id,"seat":seat,"teamOnly":team_only});
+                        let field=if kind=="reaction"{"emoji"}else{"signal"};
+                        event[field]=m[field].clone();
+                        Command::React{seat,connection,event,team_only}
+                    },
                     Some("leave")=>Command::Leave{seat,connection},
                     _=>{if !send(&mut ws,json!({"type":"error","code":"invalid_input"})).await{break;}continue}
                 };
@@ -697,6 +766,7 @@ async fn acquire(s: &Service, id: Uuid, owner: Uuid) -> Result<Option<(MatchRow,
 
 type Peers = Vec<Option<Peer>>;
 fn distribute(
+    watchers: &[mpsc::Sender<Frame>],
     peers: &Peers,
     tick: i64,
     ack: &[i64],
@@ -704,6 +774,18 @@ fn distribute(
     lease: Option<&Lease>,
 ) {
     for (seat, view) in views {
+        if seat == 0
+            && let Some(public) = view.get("spectatorView")
+        {
+            for tx in watchers {
+                let _ = tx.try_send(Frame::State {
+                    tick,
+                    ack: 0,
+                    view: public.clone(),
+                    lease: lease.cloned(),
+                });
+            }
+        }
         if let Some(peer) = &peers[seat] {
             let _ = peer.tx.try_send(Frame::State {
                 tick,
@@ -714,7 +796,15 @@ fn distribute(
         }
     }
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Schedule {
+    realtime: bool,
+    wake_at_ms: Option<u64>,
+}
+
 struct Step {
+    schedule: Option<Schedule>,
     instance: Instance,
     outcome: Option<Value>,
     views: Vec<(usize, Value)>,
@@ -744,6 +834,12 @@ async fn apply_step(
         } else {
             None
         };
+        let (schedule, outcome) = match outcome {
+            Some(v) if v.get("$arena").is_some() => {
+                (Some(serde_json::from_value(v["$arena"].clone())?), None)
+            }
+            other => (None, other),
+        };
         let selected = if outcome.is_some() {
             (0..seats).collect()
         } else {
@@ -759,6 +855,7 @@ async fn apply_step(
             None
         };
         Ok(Step {
+            schedule,
             instance,
             outcome,
             views,
@@ -861,6 +958,7 @@ async fn run_worker(
         }
     };
     let mut peers: Peers = (0..n).map(|_| None).collect();
+    let mut watchers: Vec<mpsc::Sender<Frame>> = Vec::new();
     let mut absent = vec![Instant::now(); n];
     let mut started = false;
     let checkpoints = r.recovery == "checkpoint";
@@ -881,6 +979,8 @@ async fn run_worker(
     let mut pending_ack = r.acknowledged.clone();
     let mut tick_timer = tokio::time::interval(Duration::from_secs_f64(1. / (hz.max(1) as f64)));
     tick_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut realtime = hz > 0;
+    let mut wake: Option<tokio::time::Instant> = None;
     let mut grace_timer = tokio::time::interval(Duration::from_millis(400));
     grace_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_checkpoint = Instant::now();
@@ -898,13 +998,18 @@ async fn run_worker(
         if events.is_empty() && !send_view {
             tokio::select! {
                 cmd=rx.recv()=>if let Some(cmd)=cmd{commands.push(cmd)}else{return Ok(())},
-                scheduled=tick_timer.tick(),if hz>0=>{ticked=true;s.0.metrics.delay(tokio::time::Instant::now().saturating_duration_since(scheduled),Duration::from_secs_f64(1./hz as f64));},
+                _=async {if let Some(at)=wake {tokio::time::sleep_until(at).await}else{std::future::pending::<()>().await}}=>{
+                    wake=None;
+                    events.push(json!({"type":"timer"}));
+                    send_view=true;
+                },
+                scheduled=tick_timer.tick(),if realtime=>{ticked=true;s.0.metrics.delay(tokio::time::Instant::now().saturating_duration_since(scheduled),Duration::from_secs_f64(1./hz as f64));},
                 _=grace_timer.tick()=>check_grace=true,
                 change=housekeeping.changed()=>change?,
                 committed=saves.committed(&writes)=>{
                     let saved = committed?;
                     housekeeping.ensure_owned()?;
-                    distribute(&peers, saved.tick, &saved.acknowledged, saved.views, Some(&lease));
+                    distribute(&watchers,&peers, saved.tick, &saved.acknowledged, saved.views, Some(&lease));
                 }
             }
         }
@@ -917,6 +1022,38 @@ async fn run_worker(
         }
         for cmd in commands {
             match cmd {
+                Command::Watch { tx } => {
+                    watchers.retain(|w| !w.is_closed());
+                    if watchers.len() < 32 {
+                        watchers.push(tx);
+                        send_view = true;
+                    } else {
+                        let _ = tx.try_send(Frame::Close(1013, "spectator capacity"));
+                    }
+                }
+                Command::React {
+                    seat,
+                    connection,
+                    event,
+                    team_only,
+                } if peers[seat]
+                    .as_ref()
+                    .is_some_and(|p| p.connection == connection) =>
+                {
+                    let team = |i: usize| r.config["teams"][i].as_u64();
+                    for (i, p) in peers.iter().enumerate() {
+                        if let Some(peer) = p
+                            && (!team_only || (team(seat).is_some() && team(seat) == team(i)))
+                        {
+                            let _ = peer.tx.try_send(Frame::Json(event.clone()));
+                        }
+                    }
+                    if !team_only {
+                        for tx in &watchers {
+                            let _ = tx.try_send(Frame::Json(event.clone()));
+                        }
+                    }
+                }
                 Command::Attach { seat, peer } => {
                     if let Some(old) = peers[seat].replace(peer) {
                         let _ = old.tx.try_send(Frame::Close(4409, "seat replaced"));
@@ -958,7 +1095,7 @@ async fn run_worker(
                             json!({"type":"error","code":"sequence_gap","expectedSeq":expected}),
                         ));
                     }
-                    if hz == 0 {
+                    if !realtime {
                         send_view = true;
                     }
                 }
@@ -1007,12 +1144,12 @@ async fn run_worker(
         let advance = changed || ticked;
         let dt = if ticked && hz > 0 {
             (((r.tick + 1) * 1_000_000 / hz as i64) - (r.tick * 1_000_000 / hz as i64)) as u32
-        } else if hz == 0 && changed {
+        } else if !realtime && changed {
             timed.elapsed().as_micros().min(u32::MAX as u128) as u32
         } else {
             0
         };
-        if ticked || (hz == 0 && changed) {
+        if ticked || (!realtime && changed) {
             r.tick += 1;
             timed = Instant::now();
         }
@@ -1027,7 +1164,7 @@ async fn run_worker(
         });
         let show = send_view
             || (checkpoints && changed)
-            || (advance && (snapshot_due || hz == 0 || (snap_hz == 0 && changed)));
+            || (advance && (snapshot_due || !realtime || (snap_hz == 0 && changed)));
         let save = checkpoints
             && (changed
                 || (advance && last_checkpoint.elapsed() >= Duration::from_secs(2))
@@ -1040,7 +1177,7 @@ async fn run_worker(
             peers
                 .iter()
                 .enumerate()
-                .filter_map(|(i, p)| p.as_ref().map(|_| i))
+                .filter_map(|(i, p)| (p.is_some() || (i == 0 && !watchers.is_empty())).then_some(i))
                 .collect()
         } else {
             Vec::new()
@@ -1063,6 +1200,23 @@ async fn run_worker(
             Ok(step) => step,
             Err(e) => break (Err(e), Vec::new()),
         };
+        if let Some(schedule) = step.schedule {
+            let active = schedule.realtime && hz > 0;
+            if active && !realtime {
+                tick_timer.reset();
+            }
+            if realtime && !active && !show {
+                send_view = true;
+            }
+            realtime = active;
+            // Bound overdue or malicious timer requests to at most 100 wakes per second.
+            wake = schedule.wake_at_ms.map(|ms| {
+                let elapsed =
+                    clock_anchor.elapsed().as_millis() as u64 + initial_clock_us as u64 / 1000;
+                tokio::time::Instant::now()
+                    + Duration::from_millis(ms.saturating_sub(elapsed).clamp(10, 86_400_000))
+            });
+        }
         instance = step.instance;
         r.acknowledged.clone_from(&pending_ack);
         if let Some(result) = step.outcome {
@@ -1086,7 +1240,14 @@ async fn run_worker(
             );
             last_checkpoint = Instant::now();
         } else if show && !saves.pending() {
-            distribute(&peers, r.tick, &r.acknowledged, step.views, Some(&lease));
+            distribute(
+                &watchers,
+                &peers,
+                r.tick,
+                &r.acknowledged,
+                step.views,
+                Some(&lease),
+            );
         }
         if show {
             last_view = Some(Instant::now());
@@ -1112,7 +1273,19 @@ async fn run_worker(
     let views: Vec<_> = final_seats.iter().map(|(_, view)| view.clone()).collect();
     let committed = writes.finish(&r, status, reason, result, &views);
     let message = committed.await??;
-    distribute(&peers, r.tick, &r.acknowledged, final_seats, None);
+    distribute(
+        &watchers,
+        &peers,
+        r.tick,
+        &r.acknowledged,
+        final_seats,
+        None,
+    );
+    for tx in &watchers {
+        let _ = tx.try_send(Frame::Json(
+            json!({"type":"finished","matchId":id,"status":status}),
+        ));
+    }
     for peer in peers.iter().flatten() {
         let _ = peer.tx.try_send(Frame::Json(message.clone()));
         if result.is_some() {

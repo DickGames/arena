@@ -156,6 +156,12 @@ impl Teams {
             .filter_map(move |(i, t)| (*t == team).then_some(i as u32))
     }
 }
+/// Return this as the nonterminal advance result to select fixed ticks or idle
+/// processing and optionally request a one-shot timer at absolute match time.
+pub fn schedule(realtime: bool, wake_at_ms: Option<u64>) -> serde_json::Value {
+    serde_json::json!({"$arena":{"realtime":realtime,"wakeAtMs":wake_at_ms}})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

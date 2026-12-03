@@ -85,6 +85,10 @@ async function start() {
       env: {
         ...process.env,
         DG_LIFECYCLE_FIXTURE: blobs,
+        DG_LOBBY_ORIGIN: 'https://games.example.org',
+        DG_LOBBY_GAMES: 'tutorial-map,tele-pong',
+        DG_LOBBY_BOTS: 'tele-pong',
+        DG_LOBBY_SPECTATORS: 'tutorial-map',
         DG_PORT_FILE: file,
         DG_ADMIN_TOKEN: admin,
         DG_TICKET_SECRET: key,
@@ -220,6 +224,54 @@ async function connect(host, id, t, protocol = 2) {
     closed,
     state: (test = () => true) => next((m) => m.type === 'state' && test(m)),
   };
+}
+async function lobbyLifecycle(host) {
+  async function lobby(action, fields={}, status=200) {
+    const response=await fetch(host.url+'/lobby',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({game:'tutorial-map',action,...fields})});
+    const body=await response.json();
+    assert.equal(response.status,status,body.error);
+    return body;
+  }
+  const seat=({code,member})=>({code,member});
+  await lobby('create',{game:'disabled'},404);
+  await lobby('bot',{},400);
+  const bot=await lobby('bot',{game:'tele-pong'});
+  assert.equal(bot.context.role,0);
+  const waiting=await lobby('create');
+  assert.equal(waiting.status,'waiting');
+  await lobby('poll',{code:waiting.code,member:randomUUID()},404);
+  const [q1,q2]=await Promise.all([lobby('quick'),lobby('quick')]);
+  assert.equal(q1.code,q2.code);
+  assert.notEqual(q1.code,waiting.code);
+  const cancelled=await lobby('create');
+  await lobby('cancel',seat(cancelled));
+  await lobby('join',{code:cancelled.code},404);
+  const b=await lobby('join',{code:waiting.code.toLowerCase()});
+  await lobby('join',{code:waiting.code},409);
+  const a=await lobby('poll',seat(waiting));
+  const id=a.context.matchId;
+  assert.equal(id,b.context.matchId);
+  assert.equal(a.context.wsUrl,'wss://games.example.org/ws/'+id);
+  assert.equal(a.context.role,0);assert.equal(b.context.role,1);
+  const left=await connect(host,id,a.context.ticket);
+  const right=await connect(host,id,b.context.ticket);
+  await left.state(m=>m.view.online.every(Boolean));
+  const spectator=await lobby('watch',{code:a.code});
+  const viewer=await connect(host,id,spectator.context.ticket);
+  assert.deepEqual((await viewer.state()).view,{turn:0,moves:0});
+  left.send({type:'reaction',emoji:'👍'});
+  assert.equal((await right.next(m=>m.type==='reaction')).seat,0);
+  left.send({type:'input',seq:1,payload:{type:'passAfter'}});
+  await viewer.state(m=>m.view.turn===1);
+  await lobby('rematch',seat(a),409);
+  left.send({type:'leave'});
+  await right.next(m=>m.type==='finished');
+  const replayA=await lobby('rematch',seat(a));
+  const replayB=await lobby('rematch',seat(b));
+  assert.equal(replayA.code,replayB.code);
+  assert.notEqual(replayB.context.matchId,id);
+  assert.equal((await lobby('poll',seat(replayA))).context.matchId,replayB.context.matchId);
+  assert.ok(!attempted.has(id));
 }
 // Use one private SQL transaction for the lock and the observer. PostgreSQL
 // confirms that the game's specific statement is waiting before we test its WS.
@@ -357,6 +409,7 @@ try {
   const first = await start();
   const a = await release(first, 'tutorial-map', 1),
     pong = await release(first, 'tele-pong', 1);
+  await lobbyLifecycle(first);
   await pongDuringHousekeeping(first, pong);
   await checkpointAndExpiry(first, a);
   const id = randomUUID(),

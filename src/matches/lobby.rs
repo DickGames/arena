@@ -96,11 +96,15 @@ pub(super) async fn handle(
     if !enabled("DG_LOBBY_GAMES") {
         return Err(missing());
     }
+    let watching = q.action == "watch";
+    if watching && (!enabled("DG_LOBBY_SPECTATORS") || crate::providers::external(&q.game)) {
+        return Err(missing());
+    }
     let mut bot = q.action == "bot";
     if bot && !enabled("DG_LOBBY_BOTS") {
         return Err(bad("bot_unavailable"));
     }
-    let fresh = matches!(q.action.as_str(), "quick" | "bot" | "create" | "join");
+    let fresh = watching || matches!(q.action.as_str(), "quick" | "bot" | "create" | "join");
     let member = if fresh {
         Uuid::new_v4().to_string()
     } else {
@@ -163,6 +167,11 @@ pub(super) async fn handle(
     }
     match q.action.as_str() {
         "create" | "bot" | "quick" | "join" | "poll" => {}
+        "watch" => {
+            if r.match_id.is_none() {
+                return Err(bad("not_matched"));
+            }
+        }
         "cancel" => {
             if r.match_id.is_some() {
                 return Err(Api(StatusCode::CONFLICT, "already_matched"));
@@ -204,7 +213,7 @@ pub(super) async fn handle(
         }
         _ => return Err(bad("unknown_action")),
     }
-    if !r.members.contains(&key) {
+    if !watching && !r.members.contains(&key) {
         if r.match_id.is_some() {
             return Err(Api(StatusCode::CONFLICT, "room_full"));
         }
@@ -226,11 +235,14 @@ pub(super) async fn handle(
     tx.commit().await.map_err(db_error)?;
     let mut out = json!({"status":"waiting","code":r.code,"member":member,"players":r.members.len(),"seats":r.seats});
     if let Some(id) = r.match_id {
-        let role = r
-            .members
-            .iter()
-            .position(|k| k == &key)
-            .ok_or_else(missing)?;
+        let role = if watching {
+            u32::MAX as usize
+        } else {
+            r.members
+                .iter()
+                .position(|k| k == &key)
+                .ok_or_else(missing)?
+        };
         if external {
             match crate::providers::allocate(&q.game, id, role, r.seats).await {
                 Ok(context) => {
@@ -281,6 +293,7 @@ pub(super) async fn handle(
             URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
         ));
         context["role"] = json!(role);
+        context["spectator"] = json!(watching);
         context["wsUrl"] = json!(format!("{ws}/ws/{id}"));
         context["type"] = json!("dg:context");
         context["version"] = json!(1);
