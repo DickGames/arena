@@ -5,3 +5,5 @@
 !sql/**
 !wit/**
 !sdk/browser/**
+!sdk/wire/**
+sdk/wire/target/**

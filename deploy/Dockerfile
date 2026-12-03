@@ -5,6 +5,7 @@ COPY src src
 COPY sql sql
 COPY wit wit
 COPY sdk/browser sdk/browser
+COPY sdk/wire sdk/wire
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/target cargo build -j 3 --locked --release --bin dg-match-service && cp target/release/dg-match-service /tmp/match-service
 
 FROM debian:bookworm-slim

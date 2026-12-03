@@ -502,24 +502,39 @@ async fn close(ws: &mut WebSocket, code: u16, reason: &'static str) {
         })))
         .await;
 }
+fn binary(ws: &WebSocket) -> bool {
+    ws.protocol().is_some_and(|p| p == arena_wire::PROTOBUF)
+}
+fn packet(ws: &WebSocket, frame: Message) -> Option<Value> {
+    match (binary(ws), frame) {
+        (true, Message::Binary(b)) => arena_wire::decode(&b).ok(),
+        (false, Message::Text(s)) => serde_json::from_str(&s).ok(),
+        _ => None,
+    }
+}
 async fn send(ws: &mut WebSocket, v: Value) -> bool {
+    let frame = if binary(ws) {
+        let Ok(bytes) = arena_wire::encode(&v) else {
+            return false;
+        };
+        Message::Binary(bytes.into())
+    } else {
+        Message::Text(v.to_string().into())
+    };
     matches!(
-        tokio::time::timeout(
-            Duration::from_secs(3),
-            ws.send(Message::Text(v.to_string().into()))
-        )
-        .await,
+        tokio::time::timeout(Duration::from_secs(3), ws.send(frame)).await,
         Ok(Ok(()))
     )
 }
 async fn upgrade(State(s): State<Service>, Path(id): Path<Uuid>, ws: WebSocketUpgrade) -> Response {
-    ws.max_message_size(16 * 1024)
+    ws.protocols([arena_wire::PROTOBUF, arena_wire::JSON])
+        .max_message_size(16 * 1024)
         .max_frame_size(16 * 1024)
         .on_upgrade(move |ws| connection(s, id, ws))
 }
 async fn connection(s: Service, id: Uuid, mut ws: WebSocket) {
     let auth = match tokio::time::timeout(Duration::from_secs(5), ws.recv()).await {
-        Ok(Some(Ok(Message::Text(text)))) => serde_json::from_str::<Value>(&text).ok(),
+        Ok(Some(Ok(frame))) => packet(&ws, frame),
         _ => None,
     };
     let Some((claims, p)) = auth.as_ref().and_then(|a| {
@@ -532,7 +547,7 @@ async fn connection(s: Service, id: Uuid, mut ws: WebSocket) {
         close(&mut ws, 4401, "invalid ticket").await;
         return;
     };
-    if p.is_some_and(|n| n != 1 && n != 2) {
+    if (binary(&ws) && p != Some(2)) || p.is_some_and(|n| n != 1 && n != 2) {
         close(&mut ws, 4400, "unknown transport protocol").await;
         return;
     }
@@ -658,10 +673,10 @@ async fn connection(s: Service, id: Uuid, mut ws: WebSocket) {
             msg=ws.recv()=>{
                 let Some(Ok(frame))=msg else{break};
                 last_packet=Instant::now();
-                let Message::Text(text)=frame else {if matches!(frame,Message::Close(_)){break;} continue};
+                if matches!(frame,Message::Close(_)){break;} if matches!(frame,Message::Ping(_)|Message::Pong(_)){continue}
                 allowance=(allowance+rate_at.elapsed().as_secs_f32()*100.).min(100.);rate_at=Instant::now();
                 if allowance<1.{close(&mut ws,4429,"rate limited").await;break};allowance-=1.;
-                let Ok(m)=serde_json::from_str::<Value>(&text) else {close(&mut ws,4400,"invalid message").await;break};
+                let Some(m)=packet(&ws,frame) else {close(&mut ws,4400,"invalid message").await;break};
                 let cmd=match m["type"].as_str(){
                     Some("input") if m.get("payload").is_some() && m["seq"].as_i64().is_some_and(|n|(1..=MAX_SAFE_SEQ).contains(&n)) =>
                         Command::Input{seat,connection,seq:m["seq"].as_i64(),payload:m["payload"].clone()},
