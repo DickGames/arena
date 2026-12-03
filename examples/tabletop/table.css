@@ -341,3 +341,8 @@ section button {
     margin-bottom: 22px;
   }
 }
+
+/* The portal floats its back button over the upper left corner. */
+body.portal header {
+  padding-left: 48px;
+}

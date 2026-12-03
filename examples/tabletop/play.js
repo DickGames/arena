@@ -1,6 +1,7 @@
 import { game, title } from "./game.js";
 const sdk = window.DickGames,
   mp = sdk?.multiplayer;
+document.body.classList.toggle("portal", sdk?.target === "portal");
 const connectMatch =
   mp?.connectMatch ?? (await import("/sdk/match-v1.js")).connectMatch;
 const query = new URLSearchParams(location.search);
