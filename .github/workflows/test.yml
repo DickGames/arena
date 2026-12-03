@@ -25,6 +25,7 @@ jobs:
           node-version: 24
       - run: rustup toolchain install 1.97.1 --profile minimal --target wasm32-wasip2 && rustup override set 1.97.1
       - run: |
+          bash scripts/sync-sdk.sh check
           npm test
           cargo test --locked --manifest-path sdk/rust/Cargo.toml
           sh examples/tabletop/build.sh

@@ -1,11 +1,12 @@
 //! A match UUID pins one published ruleset. PostgreSQL owns its lifecycle and the
 //! outbox. Only the worker holding the unexpired fencing token may commit results.
 use crate::artifacts::Saving;
-use crate::{artifacts::Registry, runtime::Instance};
-mod checkpoints;
+use crate::artifacts::Registry;
+use multiplayer_server::runtime::apply_step;
+use multiplayer_server::{persistence as checkpoints,timing::snapshot_tick};
 mod housekeeping;
 mod lobby;
-mod metrics;
+use multiplayer_server::metrics;
 mod persistence;
 use anyhow::{Result, ensure};
 use axum::{
@@ -880,88 +881,6 @@ fn distribute(
         }
     }
 }
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Schedule {
-    #[serde(default)]
-    checkpoint: bool,
-    realtime: bool,
-    wake_at_ms: Option<u64>,
-}
-
-struct Step {
-    schedule: Option<Schedule>,
-    instance: Instance,
-    outcome: Option<Value>,
-    views: Vec<(usize, Value)>,
-    checkpoint: Option<Vec<u8>>,
-}
-async fn apply_step(
-    metrics: Arc<Metrics>,
-    lease: Lease,
-    mut instance: Instance,
-    clock: i64,
-    dt: u32,
-    events: Vec<Value>,
-    advance: bool,
-    view_seats: Vec<usize>,
-    seats: usize,
-    save: bool,
-    allow_marker: bool,
-) -> Result<Step> {
-    tokio::task::spawn_blocking(move || {
-        ensure!(lease.is_valid(), "match ownership lost before guest step");
-        let outcome = if advance {
-            {
-                let start = Instant::now();
-                let outcome = instance.advance((clock / 1000) as u64, dt, &Value::Array(events));
-                metrics.step(start.elapsed());
-                outcome?
-            }
-        } else {
-            None
-        };
-        let (schedule, outcome): (Option<Schedule>, _) = match outcome {
-            Some(v) if v.get("$arena").is_some() => {
-                (Some(serde_json::from_value(v["$arena"].clone())?), None)
-            }
-            other => (None, other),
-        };
-        let selected = if outcome.is_some() {
-            (0..seats).collect()
-        } else {
-            view_seats
-        };
-        let views = selected
-            .into_iter()
-            .map(|seat| Ok((seat, instance.view(seat as u32)?)))
-            .collect::<Result<_>>()?;
-        let marked = allow_marker && schedule.as_ref().is_some_and(|s| s.checkpoint);
-        let checkpoint = if (save || marked) && outcome.is_none() {
-            Some(instance.save()?)
-        } else {
-            None
-        };
-        Ok(Step {
-            schedule,
-            instance,
-            outcome,
-            views,
-            checkpoint,
-        })
-    })
-    .await?
-}
-// Schedule snapshots on simulation boundaries. Measuring from completion of
-// the previous projection adds an extra tick whenever the worker runs late.
-fn snapshot_tick(tick: i64, hz: u32, snapshots: u32) -> bool {
-    if tick <= 0 || hz == 0 || snapshots == 0 {
-        return false;
-    }
-    let slot = |t: i64| i128::from(t) * i128::from(snapshots) / i128::from(hz);
-    slot(tick) != slot(tick - 1)
-}
-
 #[test]
 fn snapshot_cadence_has_no_drift() {
     for (hz, rate) in [(60, 20), (60, 17), (30, 60), (1, 1), (60, 0)] {
@@ -1104,7 +1023,7 @@ async fn run_worker(
             Saving::OnTurn
         })
     };
-    let live = matches!(policy, Saving::Periodic { .. } | Saving::OnEvent);
+    let live = policy.streams();
     let mut captured = r.acknowledged.clone();
     let mut durable = r.acknowledged.clone();
     let mut flush_on_pause = false;
@@ -1299,17 +1218,7 @@ async fn run_worker(
             && (first_view
                 || flush_on_pause
                 || backlog
-                || match policy {
-                    Saving::None => false,
-                    Saving::Periodic { interval_ms } => {
-                        (!realtime && changed)
-                            || (advance
-                                && last_checkpoint.elapsed() >= Duration::from_millis(interval_ms))
-                    }
-                    Saving::OnEvent => false,
-                    Saving::OnTurn => changed || (send_view && saves.pending()),
-                    Saving::Strict => advance || (send_view && saves.pending()),
-                });
+                || policy.due(last_checkpoint.elapsed(),realtime,advance,changed,send_view && saves.pending()));
         flush_on_pause = false;
         if !advance && !show && !save {
             continue;
@@ -1325,7 +1234,7 @@ async fn run_worker(
         };
         let step = apply_step(
             s.0.metrics.clone(),
-            lease.clone(),
+            { let owner=lease.clone(); move || owner.is_valid() },
             instance,
             r.clock_us,
             dt,

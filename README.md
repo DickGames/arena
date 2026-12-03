@@ -43,3 +43,12 @@ See the [multiplayer architecture](docs/multiplayer-design.md) for planned clien
 [Four playable reference games](examples/tabletop/README.md) · [Godot and Unity Web bridge samples](examples/web-bridges/README.md)
 
 See [saving strategies and recovery](docs/multiplayer-design.md#saving-and-recovery) and [input acknowledgements](docs/wire.md#two-cumulative-input-cursors).
+
+## Host boundary
+
+[Multiplayer SDK](https://github.com/DickGames/multiplayer-sdk) owns the
+execution step, Wasm isolation, checkpoint scheduling, metrics, wire formats,
+author tools and clients. Arena owns match orchestration, PostgreSQL fencing,
+release storage, lobby and delivery. Universe runs separately. The sdk and wit
+trees are verified exports for offline CLI templates. Use multiplayer.rev and
+scripts/sync-sdk.sh to update them. No Git submodules are required.

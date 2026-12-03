@@ -286,3 +286,9 @@ mod tests {
         }
     }
 }
+
+impl multiplayer_server::persistence::CheckpointWriter for MatchWrites {
+    fn checkpoint(&self,tick:i64,clock:i64,acknowledged:Vec<i64>,bytes:Vec<u8>)->JoinHandle<Result<()>>{
+        MatchWrites::checkpoint(self,tick,clock,acknowledged,bytes)
+    }
+}

@@ -41,18 +41,7 @@ pub struct Artifact {
     pub content_type: String,
     pub visibility: String,
 }
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "strategy", rename_all = "kebab-case", deny_unknown_fields)]
-pub enum Saving {
-    None,
-    Periodic {
-        #[serde(rename = "intervalMs")]
-        interval_ms: u64,
-    },
-    OnTurn,
-    OnEvent,
-    Strict,
-}
+pub use multiplayer_server::persistence::Saving;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

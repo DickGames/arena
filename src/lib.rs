@@ -1,7 +1,7 @@
 pub mod access;
 pub mod artifacts;
-mod db_jobs;
+use multiplayer_server::db_jobs;
 pub mod matches;
-pub mod runtime;
+pub use multiplayer_wasm_host as runtime;
 mod storage;
 pub mod providers;
