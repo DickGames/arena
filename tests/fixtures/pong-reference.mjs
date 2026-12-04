@@ -1,4 +1,4 @@
-// Regenerate the compatibility samples from a checkout of DickGames/universe.
+// Regenerate the compatibility samples from a checkout of mauri-labs/universe at c7ef478 (legacy physics).
 // node tests/fixtures/pong-reference.mjs /path/to/universe > tests/fixtures/pong-trace.json
 import { createRequire } from "node:module";
 import path from "node:path";
