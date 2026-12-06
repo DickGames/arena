@@ -230,6 +230,16 @@ pub struct Registry {
     token: Arc<str>,
 }
 fn store(access: &str, secret: &str) -> Result<Arc<dyn ObjectStore>> {
+    if let Some(root) = env::var_os("DG_ARTIFACT_DIR") {
+        let path = std::path::Path::new(&root);
+        ensure!(
+            path.is_absolute() && path.is_dir(),
+            "DG_ARTIFACT_DIR must be an existing absolute directory"
+        );
+        return Ok(Arc::new(
+            object_store::local::LocalFileSystem::new_with_prefix(path)?,
+        ));
+    }
     let endpoint = env::var("S3_ENDPOINT")?;
     Ok(Arc::new(
         AmazonS3Builder::new()

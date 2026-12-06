@@ -52,3 +52,8 @@ author tools and clients. Arena owns match orchestration, PostgreSQL fencing,
 release storage, lobby and delivery. Universe runs separately. The sdk and wit
 trees are verified exports for offline CLI templates. Use multiplayer.rev and
 scripts/sync-sdk.sh to update them. No Git submodules are required.
+
+For a single host, set DG_ARTIFACT_DIR to an existing absolute directory on a
+persistent private volume instead of configuring primary S3 credentials.
+The same service identity reads and writes content-addressed objects. Back up
+the directory together with PostgreSQL. Use shared storage for multiple hosts.
